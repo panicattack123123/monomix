@@ -2,6 +2,8 @@
 
 Minimalist monochrome Windows audio mixer — per-app volume, `Alt+Wheel` control, native OSD, output switching, and voice ducking.
 
+![monomix screenshot](assets/screenshot.png)
+
 ## Features
 
 - **Per-App Audio Mixer**: WASAPI-powered live session control with real-time peak meters, per-app volume and mute, system sounds, master output & microphone controls, and automatic per-app volume memory.
