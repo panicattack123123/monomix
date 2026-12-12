@@ -1,0 +1,896 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use windows::core::{Interface, GUID, HRESULT, PCWSTR};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
+use windows::Win32::Media::Audio::{
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    DEVICE_STATE_ACTIVE,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+};
+
+use crate::model::{friendly_app_name, AppSessionInfo, AudioDeviceInfo, AudioSnapshot, MixSettings};
+use crate::osd::{OsdHandle, OsdPayload};
+use crate::win_api::{
+    build_tone_wav, get_foreground_pid_and_exe, get_process_exe_name, play_wav, to_wide,
+};
+
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    TogglePopup,
+    ShowPopup,
+}
+
+#[derive(Debug, Clone)]
+pub enum AudioCmd {
+    SetMasterVolume(f32),
+    ToggleMasterMute,
+    SetMicVolume(f32),
+    ToggleMicMute { from_hotkey: bool },
+    SetAppVolume { key: String, volume: f32 },
+    ToggleAppMute { key: String },
+    AdjustForegroundApp { delta: f32 },
+    SetDefaultPlayback(String),
+    SetDefaultCapture(String),
+    CyclePlaybackDevice { from_hotkey: bool },
+    Shutdown,
+}
+
+pub struct AudioShared {
+    pub settings: Mutex<MixSettings>,
+    pub snapshot: Mutex<AudioSnapshot>,
+    pub dirty: AtomicBool,
+    pub stop: AtomicBool,
+    pub visible: AtomicBool,
+    pub pinned: AtomicBool,
+    pub main_hwnd: AtomicIsize,
+    pub hook_hwnd: AtomicIsize,
+    pub wheel_enabled_fast: AtomicBool,
+    pub wheel_mod_fast: AtomicU8,
+    pub wheel_step_fast: AtomicU8,
+    pub hotkey_errors: Mutex<Vec<String>>,
+    pub ui_events: Mutex<Vec<UiEvent>>,
+}
+
+impl AudioShared {
+    pub fn new(settings: MixSettings, start_visible: bool) -> Arc<Self> {
+        let w_en = settings.wheel_enabled;
+        let w_mod = settings.wheel_modifier as u8;
+        let w_step = settings.wheel_step_pct;
+        Arc::new(Self {
+            settings: Mutex::new(settings),
+            snapshot: Mutex::new(AudioSnapshot::default()),
+            dirty: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            visible: AtomicBool::new(start_visible),
+            pinned: AtomicBool::new(false),
+            main_hwnd: AtomicIsize::new(0),
+            hook_hwnd: AtomicIsize::new(0),
+            wheel_enabled_fast: AtomicBool::new(w_en),
+            wheel_mod_fast: AtomicU8::new(w_mod),
+            wheel_step_fast: AtomicU8::new(w_step),
+            hotkey_errors: Mutex::new(Vec::new()),
+            ui_events: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn sync_fast_hook_flags(&self) {
+        if let Ok(s) = self.settings.lock() {
+            self.wheel_enabled_fast.store(s.wheel_enabled, Ordering::Relaxed);
+            self.wheel_mod_fast.store(s.wheel_modifier as u8, Ordering::Relaxed);
+            self.wheel_step_fast.store(s.wheel_step_pct, Ordering::Relaxed);
+        }
+    }
+
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub fn save_now(&self) {
+        if let Ok(s) = self.settings.lock() {
+            let _ = s.save();
+            self.dirty.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn save_if_dirty(&self) {
+        if self.dirty.swap(false, Ordering::Relaxed) {
+            if let Ok(s) = self.settings.lock() {
+                if s.save().is_err() {
+                    self.dirty.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    pub fn push_event(&self, ev: UiEvent) {
+        if let Ok(mut q) = self.ui_events.lock() {
+            q.push(ev);
+        }
+    }
+
+    pub fn drain_events(&self) -> Vec<UiEvent> {
+        if let Ok(mut q) = self.ui_events.lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+struct LiveSessionHandle {
+    pid: u32,
+    key: String,
+    is_system: bool,
+    vol: ISimpleAudioVolume,
+    meter: Option<IAudioMeterInformation>,
+}
+
+struct DuckState {
+    last_voice_at: Option<Instant>,
+    mult: f32,
+    pre_duck_vols: HashMap<String, f32>,
+}
+
+impl Default for DuckState {
+    fn default() -> Self {
+        Self {
+            last_voice_at: None,
+            mult: 1.0,
+            pre_duck_vols: HashMap::new(),
+        }
+    }
+}
+
+pub fn spawn_audio_engine(
+    shared: Arc<AudioShared>,
+    osd: OsdHandle,
+    egui_ctx: egui::Context,
+) -> Sender<AudioCmd> {
+    let (tx, rx) = mpsc::channel::<AudioCmd>();
+
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        run_audio_loop(shared, osd, egui_ctx, rx);
+    });
+
+    tx
+}
+
+fn run_audio_loop(
+    shared: Arc<AudioShared>,
+    osd: OsdHandle,
+    egui_ctx: egui::Context,
+    rx: Receiver<AudioCmd>,
+) {
+    let tone_switch = build_tone_wav(660.0, 987.7);
+    let tone_mute = build_tone_wav(480.0, 340.0);
+    let tone_unmute = build_tone_wav(523.25, 783.99);
+
+    let mut duck = DuckState::default();
+    let mut last_device_scan = Instant::now() - Duration::from_secs(10);
+    let mut cached_playback_devs: Vec<AudioDeviceInfo> = Vec::new();
+    let mut cached_capture_devs: Vec<AudioDeviceInfo> = Vec::new();
+    let mut last_save = Instant::now();
+
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            restore_all_ducked(&mut duck);
+            break;
+        }
+
+        // Process all pending commands immediately
+        let mut quit_now = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, AudioCmd::Shutdown) {
+                quit_now = true;
+                break;
+            }
+            handle_cmd(
+                cmd,
+                &shared,
+                &osd,
+                &mut duck,
+                &tone_switch,
+                &tone_mute,
+                &tone_unmute,
+            );
+        }
+        if quit_now {
+            restore_all_ducked(&mut duck);
+            break;
+        }
+
+        let settings = shared
+            .settings
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+
+        // Rescan device list every ~1.2s (or immediately when empty)
+        let force_dev_scan = last_device_scan.elapsed() >= Duration::from_millis(1200);
+        let snap = unsafe {
+            poll_wasapi_and_tick(
+                &settings,
+                &mut duck,
+                force_dev_scan,
+                &mut cached_playback_devs,
+                &mut cached_capture_devs,
+                &mut last_device_scan,
+            )
+        };
+
+        // Update corner mic-muted badge
+        let show_badge = settings.mic_muted_badge && snap.has_mic && snap.mic_muted;
+        osd.set_mic_muted_badge(show_badge);
+
+        if let Ok(mut s) = shared.snapshot.lock() {
+            *s = snap;
+        }
+
+        if shared.visible.load(Ordering::Relaxed) {
+            egui_ctx.request_repaint();
+        }
+
+        if last_save.elapsed() >= Duration::from_secs(2) {
+            last_save = Instant::now();
+            shared.save_if_dirty();
+        }
+
+        // Wait up to 45ms, waking instantly if a command arrives
+        match rx.recv_timeout(Duration::from_millis(45)) {
+            Ok(cmd) => {
+                if matches!(cmd, AudioCmd::Shutdown) {
+                    restore_all_ducked(&mut duck);
+                    break;
+                }
+                handle_cmd(
+                    cmd,
+                    &shared,
+                    &osd,
+                    &mut duck,
+                    &tone_switch,
+                    &tone_mute,
+                    &tone_unmute,
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                restore_all_ducked(&mut duck);
+                break;
+            }
+        }
+    }
+}
+
+fn restore_all_ducked(duck: &mut DuckState) {
+    if duck.pre_duck_vols.is_empty() {
+        duck.mult = 1.0;
+        return;
+    }
+    unsafe {
+        if let Ok(sessions) = enumerate_render_sessions() {
+            for s in &sessions {
+                if let Some(&orig) = duck.pre_duck_vols.get(&s.key) {
+                    let _ = s.vol.SetMasterVolume(orig.clamp(0.0, 1.0), std::ptr::null());
+                }
+            }
+        }
+    }
+    duck.pre_duck_vols.clear();
+    duck.mult = 1.0;
+    duck.last_voice_at = None;
+}
+
+unsafe fn enumerate_devices(data_flow: windows::Win32::Media::Audio::EDataFlow, default_id: &str) -> Vec<AudioDeviceInfo> {
+    let mut list = Vec::new();
+    let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+        return list;
+    };
+    let Ok(col) = en.EnumAudioEndpoints(data_flow, DEVICE_STATE_ACTIVE) else {
+        return list;
+    };
+    let count = col.GetCount().unwrap_or(0);
+    for i in 0..count {
+        if let Ok(dev) = col.Item(i) {
+            let id = device_id(&dev).unwrap_or_default();
+            let name = device_friendly_name(&dev).unwrap_or_else(|| format!("Устройство {}", i + 1));
+            if !id.is_empty() {
+                list.push(AudioDeviceInfo {
+                    is_default: id == default_id,
+                    id,
+                    name,
+                });
+            }
+        }
+    }
+    list
+}
+
+unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
+    let pw = dev.GetId().ok()?;
+    let s = pw.to_string().ok();
+    CoTaskMemFree(Some(pw.as_ptr() as *const _));
+    s
+}
+
+unsafe fn device_friendly_name(dev: &IMMDevice) -> Option<String> {
+    let store = dev.OpenPropertyStore(STGM_READ).ok()?;
+    let val = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+    let name = val.to_string();
+    if name.trim().is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+unsafe fn enumerate_render_sessions() -> windows::core::Result<Vec<LiveSessionHandle>> {
+    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let dev = en.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+    let mgr: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None)?;
+    let enum_sess = mgr.GetSessionEnumerator()?;
+    let count = enum_sess.GetCount()?;
+
+    let mut out = Vec::new();
+    for i in 0..count {
+        let Ok(ctrl) = enum_sess.GetSession(i) else {
+            continue;
+        };
+        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() else {
+            continue;
+        };
+        let meter = ctrl.cast::<IAudioMeterInformation>().ok();
+        let is_system = ctrl2.IsSystemSoundsSession() == HRESULT(0);
+        let pid = ctrl2.GetProcessId().unwrap_or(0);
+
+        let key = if is_system {
+            "__system__".to_string()
+        } else {
+            get_process_exe_name(pid).unwrap_or_else(|| format!("pid_{}", pid))
+        };
+
+        if !is_system && (key == "monomix.exe" || key == "audiodg.exe") {
+            continue;
+        }
+
+        out.push(LiveSessionHandle {
+            pid,
+            key,
+            is_system,
+            vol,
+            meter,
+        });
+    }
+    Ok(out)
+}
+
+unsafe fn poll_wasapi_and_tick(
+    settings: &MixSettings,
+    duck: &mut DuckState,
+    force_dev_scan: bool,
+    cached_playback_devs: &mut Vec<AudioDeviceInfo>,
+    cached_capture_devs: &mut Vec<AudioDeviceInfo>,
+    last_dev_scan: &mut Instant,
+) -> AudioSnapshot {
+    let mut snap = AudioSnapshot::default();
+
+    let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+        return snap;
+    };
+
+    // Master playback endpoint
+    if let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eConsole) {
+        snap.master_id = device_id(&dev).unwrap_or_default();
+        snap.master_name = device_friendly_name(&dev).unwrap_or_else(|| "Динамики".to_string());
+        if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+            snap.master_volume = ep.GetMasterVolumeLevelScalar().unwrap_or(1.0);
+            snap.master_muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        }
+        if let Ok(meter) = dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) {
+            snap.master_peak = meter.GetPeakValue().unwrap_or(0.0);
+        }
+    }
+
+    // Default mic capture endpoint
+    if let Ok(mic_dev) = en.GetDefaultAudioEndpoint(eCapture, eCommunications)
+        .or_else(|_| en.GetDefaultAudioEndpoint(eCapture, eConsole))
+    {
+        snap.has_mic = true;
+        snap.mic_id = device_id(&mic_dev).unwrap_or_default();
+        snap.mic_name = device_friendly_name(&mic_dev).unwrap_or_else(|| "Микрофон".to_string());
+        if let Ok(ep) = mic_dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+            snap.mic_volume = ep.GetMasterVolumeLevelScalar().unwrap_or(1.0);
+            snap.mic_muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        }
+        if let Ok(meter) = mic_dev.Activate::<IAudioMeterInformation>(CLSCTX_ALL, None) {
+            snap.mic_peak = meter.GetPeakValue().unwrap_or(0.0);
+        }
+    }
+
+    if force_dev_scan || cached_playback_devs.is_empty() {
+        *cached_playback_devs = enumerate_devices(eRender, &snap.master_id);
+        *cached_capture_devs = enumerate_devices(eCapture, &snap.mic_id);
+        *last_dev_scan = Instant::now();
+    } else {
+        for d in cached_playback_devs.iter_mut() {
+            d.is_default = d.id == snap.master_id;
+        }
+        for d in cached_capture_devs.iter_mut() {
+            d.is_default = d.id == snap.mic_id;
+        }
+    }
+    snap.playback_devices = cached_playback_devs.clone();
+    snap.capture_devices = cached_capture_devs.clone();
+
+    // Sessions & peaks
+    let live = enumerate_render_sessions().unwrap_or_default();
+
+    struct Agg {
+        display_name: String,
+        vol: f32,
+        muted: bool,
+        peak: f32,
+        is_system: bool,
+    }
+    let mut grouped: BTreeMap<String, Agg> = BTreeMap::new();
+    let mut voice_peak = 0.0_f32;
+
+    for s in &live {
+        let cur_vol = s.vol.GetMasterVolume().unwrap_or(1.0);
+        let cur_mute = s.vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        let cur_peak = s
+            .meter
+            .as_ref()
+            .and_then(|m| m.GetPeakValue().ok())
+            .unwrap_or(0.0);
+
+        if settings.voice_apps.contains(&s.key) && !cur_mute {
+            voice_peak = voice_peak.max(cur_peak);
+        }
+
+        let entry = grouped.entry(s.key.clone()).or_insert_with(|| Agg {
+            display_name: friendly_app_name(&s.key),
+            vol: cur_vol,
+            muted: cur_mute,
+            peak: 0.0,
+            is_system: s.is_system,
+        });
+        entry.peak = entry.peak.max(cur_peak);
+        entry.vol = cur_vol;
+        entry.muted = entry.muted && cur_mute;
+    }
+
+    snap.voice_peak = voice_peak;
+
+    // Auto-ducking logic
+    let target_mult = if settings.ducking_enabled {
+        if voice_peak >= settings.ducking_threshold {
+            duck.last_voice_at = Some(Instant::now());
+        }
+        let hold_active = duck
+            .last_voice_at
+            .map(|t| t.elapsed() < Duration::from_millis(settings.ducking_hold_ms))
+            .unwrap_or(false);
+        if hold_active {
+            (settings.ducking_level_pct as f32 / 100.0).clamp(0.05, 0.95)
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+
+    if !settings.ducking_enabled && !duck.pre_duck_vols.is_empty() {
+        restore_all_ducked(duck);
+    } else if settings.ducking_enabled {
+        if target_mult < duck.mult {
+            // Fast smooth attack
+            duck.mult = (duck.mult - 0.14).max(target_mult);
+        } else if target_mult > duck.mult {
+            // Smooth gentle release
+            duck.mult = (duck.mult + 0.06).min(target_mult);
+        }
+
+        if duck.mult < 0.995 {
+            snap.ducking_active = true;
+            for s in &live {
+                if s.is_system
+                    || settings.voice_apps.contains(&s.key)
+                    || settings.duck_excluded_apps.contains(&s.key)
+                {
+                    continue;
+                }
+                let orig = *duck
+                    .pre_duck_vols
+                    .entry(s.key.clone())
+                    .or_insert_with(|| s.vol.GetMasterVolume().unwrap_or(1.0));
+                let desired = (orig * duck.mult).clamp(0.0, 1.0);
+                let _ = s.vol.SetMasterVolume(desired, std::ptr::null());
+                if let Some(g) = grouped.get_mut(&s.key) {
+                    g.vol = orig;
+                }
+            }
+        } else if !duck.pre_duck_vols.is_empty() {
+            restore_all_ducked(duck);
+        }
+    }
+
+    // Volume memory enforcement (skip if currently ducked)
+    if settings.volume_memory_enabled && !snap.ducking_active {
+        for s in &live {
+            if let Some(&saved) = settings.saved_volumes.get(&s.key) {
+                let cur = s.vol.GetMasterVolume().unwrap_or(saved);
+                if (cur - saved).abs() > 0.025 {
+                    let _ = s.vol.SetMasterVolume(saved.clamp(0.0, 1.0), std::ptr::null());
+                    if let Some(g) = grouped.get_mut(&s.key) {
+                        g.vol = saved;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sessions_vec: Vec<AppSessionInfo> = grouped
+        .into_iter()
+        .map(|(key, a)| AppSessionInfo {
+            is_ducked: snap.ducking_active && duck.pre_duck_vols.contains_key(&key),
+            key,
+            display_name: a.display_name,
+            volume: a.vol,
+            muted: a.muted,
+            peak: a.peak,
+            is_system: a.is_system,
+        })
+        .collect();
+
+    // Stable deterministic sort: apps alphabetically, system sounds last (prevents rows jumping on audio gaps)
+    sessions_vec.sort_by(|a, b| {
+        a.is_system
+            .cmp(&b.is_system)
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+
+    snap.sessions = sessions_vec;
+    snap
+}
+
+fn handle_cmd(
+    cmd: AudioCmd,
+    shared: &Arc<AudioShared>,
+    osd: &OsdHandle,
+    duck: &mut DuckState,
+    tone_switch: &[u8],
+    tone_mute: &[u8],
+    tone_unmute: &[u8],
+) {
+    let settings = shared
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+
+    unsafe {
+        match cmd {
+            AudioCmd::SetMasterVolume(vol) => {
+                let clamped = vol.clamp(0.0, 1.0);
+                if let Ok(ep) = get_default_endpoint_vol(eRender, eConsole) {
+                    let _ = ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null());
+                    if clamped > 0.0 {
+                        let _ = ep.SetMute(false, std::ptr::null());
+                    }
+                }
+            }
+            AudioCmd::ToggleMasterMute => {
+                if let Ok(ep) = get_default_endpoint_vol(eRender, eConsole) {
+                    let muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    let _ = ep.SetMute(!muted, std::ptr::null());
+                }
+            }
+            AudioCmd::SetMicVolume(vol) => {
+                let clamped = vol.clamp(0.0, 1.0);
+                if let Ok(ep) = get_default_endpoint_vol(eCapture, eCommunications)
+                    .or_else(|_| get_default_endpoint_vol(eCapture, eConsole))
+                {
+                    let _ = ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null());
+                }
+            }
+            AudioCmd::ToggleMicMute { from_hotkey } => {
+                if let Ok(ep) = get_default_endpoint_vol(eCapture, eCommunications)
+                    .or_else(|_| get_default_endpoint_vol(eCapture, eConsole))
+                {
+                    let was_muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    let next_muted = !was_muted;
+                    let _ = ep.SetMute(next_muted, std::ptr::null());
+                    osd.set_mic_muted_badge(settings.mic_muted_badge && next_muted);
+                    if from_hotkey && settings.osd_enabled {
+                        osd.show(OsdPayload::Notice {
+                            title: if next_muted {
+                                "Микрофон выключен".to_string()
+                            } else {
+                                "Микрофон включён".to_string()
+                            },
+                            subtitle: if next_muted {
+                                "MUTE активен".to_string()
+                            } else {
+                                "Запись активна".to_string()
+                            },
+                            accent_muted: next_muted,
+                        });
+                    }
+                    if from_hotkey && settings.sound_feedback {
+                        play_wav(if next_muted { tone_mute } else { tone_unmute });
+                    }
+                }
+            }
+            AudioCmd::SetAppVolume { key, volume } => {
+                let clamped = volume.clamp(0.0, 1.0);
+                if duck.pre_duck_vols.contains_key(&key) {
+                    duck.pre_duck_vols.insert(key.clone(), clamped);
+                }
+                if let Ok(sessions) = enumerate_render_sessions() {
+                    let apply_vol = if duck.mult < 0.995 && duck.pre_duck_vols.contains_key(&key) {
+                        (clamped * duck.mult).clamp(0.0, 1.0)
+                    } else {
+                        clamped
+                    };
+                    for s in &sessions {
+                        if s.key == key {
+                            let _ = s.vol.SetMasterVolume(apply_vol, std::ptr::null());
+                            if clamped > 0.0 {
+                                let _ = s.vol.SetMute(false, std::ptr::null());
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut st) = shared.settings.lock() {
+                    if st.saved_volumes.contains_key(&key) {
+                        st.saved_volumes.insert(key, clamped);
+                        shared.mark_dirty();
+                    }
+                }
+            }
+            AudioCmd::ToggleAppMute { key } => {
+                if let Ok(sessions) = enumerate_render_sessions() {
+                    let first_muted = sessions
+                        .iter()
+                        .find(|s| s.key == key)
+                        .and_then(|s| s.vol.GetMute().ok())
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false);
+                    let next = !first_muted;
+                    for s in &sessions {
+                        if s.key == key {
+                            let _ = s.vol.SetMute(next, std::ptr::null());
+                        }
+                    }
+                }
+            }
+            AudioCmd::AdjustForegroundApp { delta } => {
+                adjust_foreground_app(delta, shared, osd, duck, &settings);
+            }
+            AudioCmd::SetDefaultPlayback(id) => {
+                if set_default_audio_endpoint(&id).is_ok() && settings.osd_enabled {
+                    let name = shared
+                        .snapshot
+                        .lock()
+                        .ok()
+                        .and_then(|s| {
+                            s.playback_devices
+                                .iter()
+                                .find(|d| d.id == id)
+                                .map(|d| d.name.clone())
+                        })
+                        .unwrap_or_else(|| "Устройство переключено".to_string());
+                    osd.show(OsdPayload::Notice {
+                        title: "Вывод звука".to_string(),
+                        subtitle: name,
+                        accent_muted: false,
+                    });
+                }
+            }
+            AudioCmd::SetDefaultCapture(id) => {
+                let _ = set_default_audio_endpoint(&id);
+            }
+            AudioCmd::CyclePlaybackDevice { from_hotkey } => {
+                let (devices, cur_id) = {
+                    let snap = shared.snapshot.lock().ok();
+                    let devs = snap
+                        .as_ref()
+                        .map(|s| s.playback_devices.clone())
+                        .unwrap_or_default();
+                    let cur = snap.as_ref().map(|s| s.master_id.clone()).unwrap_or_default();
+                    (devs, cur)
+                };
+
+                let candidates: Vec<AudioDeviceInfo> = if settings.favorite_outputs.len() >= 2 {
+                    let favs: Vec<AudioDeviceInfo> = devices
+                        .iter()
+                        .filter(|d| settings.favorite_outputs.contains(&d.id))
+                        .cloned()
+                        .collect();
+                    if favs.len() >= 2 { favs } else { devices }
+                } else {
+                    devices
+                };
+
+                if candidates.len() >= 2 {
+                    let cur_idx = candidates.iter().position(|d| d.id == cur_id).unwrap_or(0);
+                    let next_dev = &candidates[(cur_idx + 1) % candidates.len()];
+                    if set_default_audio_endpoint(&next_dev.id).is_ok() {
+                        if settings.osd_enabled {
+                            osd.show(OsdPayload::Notice {
+                                title: "Вывод звука".to_string(),
+                                subtitle: next_dev.name.clone(),
+                                accent_muted: false,
+                            });
+                        }
+                        if from_hotkey && settings.sound_feedback {
+                            play_wav(tone_switch);
+                        }
+                    }
+                }
+            }
+            AudioCmd::Shutdown => {}
+        }
+    }
+}
+
+unsafe fn adjust_foreground_app(
+    delta: f32,
+    shared: &Arc<AudioShared>,
+    osd: &OsdHandle,
+    duck: &mut DuckState,
+    settings: &MixSettings,
+) {
+    let fg = get_foreground_pid_and_exe();
+    let sessions = enumerate_render_sessions().unwrap_or_default();
+
+    if let Some((fg_pid, fg_exe)) = fg {
+        // Prefer exact PID match, fallback to any session of the same executable (Chrome/Discord child processes)
+        let has_pid = sessions.iter().any(|s| s.pid == fg_pid);
+        let matched: Vec<&LiveSessionHandle> = if has_pid {
+            sessions.iter().filter(|s| s.pid == fg_pid).collect()
+        } else {
+            sessions.iter().filter(|s| s.key == fg_exe).collect()
+        };
+
+        if !matched.is_empty() {
+            let key = matched[0].key.clone();
+            let base_vol = if let Some(&orig) = duck.pre_duck_vols.get(&key) {
+                orig
+            } else {
+                matched[0].vol.GetMasterVolume().unwrap_or(1.0)
+            };
+            let new_vol = (base_vol + delta).clamp(0.0, 1.0);
+            if duck.pre_duck_vols.contains_key(&key) {
+                duck.pre_duck_vols.insert(key.clone(), new_vol);
+            }
+            let apply_vol = if duck.mult < 0.995 && duck.pre_duck_vols.contains_key(&key) {
+                (new_vol * duck.mult).clamp(0.0, 1.0)
+            } else {
+                new_vol
+            };
+
+            let mut final_muted = false;
+            for s in &matched {
+                let _ = s.vol.SetMasterVolume(apply_vol, std::ptr::null());
+                if delta > 0.0 {
+                    let _ = s.vol.SetMute(false, std::ptr::null());
+                } else {
+                    final_muted = s.vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                }
+            }
+
+            if let Ok(mut st) = shared.settings.lock() {
+                if st.saved_volumes.contains_key(&key) {
+                    st.saved_volumes.insert(key.clone(), new_vol);
+                    shared.mark_dirty();
+                }
+            }
+
+            if settings.osd_enabled {
+                osd.show(OsdPayload::Volume {
+                    title: friendly_app_name(&key),
+                    percent: (new_vol * 100.0).round() as u8,
+                    muted: final_muted || new_vol <= 0.001,
+                });
+            }
+            return;
+        }
+    }
+
+    // Fallback to Master volume if foreground app has no active audio session
+    if settings.wheel_fallback_master {
+        if let Ok(ep) = get_default_endpoint_vol(eRender, eConsole) {
+            let cur = ep.GetMasterVolumeLevelScalar().unwrap_or(0.5);
+            let next = (cur + delta).clamp(0.0, 1.0);
+            let _ = ep.SetMasterVolumeLevelScalar(next, std::ptr::null());
+            let mut muted = false;
+            if delta > 0.0 {
+                let _ = ep.SetMute(false, std::ptr::null());
+            } else {
+                muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            }
+            if settings.osd_enabled {
+                osd.show(OsdPayload::Volume {
+                    title: "Общая громкость".to_string(),
+                    percent: (next * 100.0).round() as u8,
+                    muted: muted || next <= 0.001,
+                });
+            }
+        }
+    }
+}
+
+unsafe fn get_default_endpoint_vol(
+    flow: windows::Win32::Media::Audio::EDataFlow,
+    role: windows::Win32::Media::Audio::ERole,
+) -> windows::core::Result<IAudioEndpointVolume> {
+    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let dev = en.GetDefaultAudioEndpoint(flow, role)?;
+    dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+}
+
+/// Switches the Windows default audio endpoint across Console, Multimedia, and Communications roles
+/// via the undocumented COM `IPolicyConfig` client.
+unsafe fn set_default_audio_endpoint(device_id: &str) -> windows::core::Result<()> {
+    // CLSID_CPolicyConfigClient: {870af99c-171d-4f9e-af0d-e63df40c2bc9}
+    const CLSID_POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+    // IID_IPolicyConfig: {f8679f50-850a-41cf-9c72-430f290290c8}
+    const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+
+    #[repr(C)]
+    struct PolicyConfigVtbl {
+        // IUnknown (0..2) + 10 IPolicyConfig methods before SetDefaultEndpoint (index 13)
+        base: [*const core::ffi::c_void; 13],
+        set_default_endpoint:
+            unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR, u32) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct PolicyConfigObj {
+        vtbl: *const PolicyConfigVtbl,
+    }
+
+    let unk: windows::core::IUnknown = CoCreateInstance(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL)?;
+    let mut raw_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+    unk.query(&IID_POLICY_CONFIG, &mut raw_ptr).ok()?;
+    if raw_ptr.is_null() {
+        return Err(windows::core::Error::from_hresult(HRESULT(-1)));
+    }
+
+    let wide = to_wide(device_id);
+    let obj = raw_ptr as *mut PolicyConfigObj;
+    let set_fn = (*(*obj).vtbl).set_default_endpoint;
+
+    for role in [eConsole.0 as u32, eMultimedia.0 as u32, eCommunications.0 as u32] {
+        let hr = set_fn(raw_ptr, PCWSTR(wide.as_ptr()), role);
+        if hr.is_err() {
+            // Release raw_ptr via IUnknown::Release (vtable[2])
+            let release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+                std::mem::transmute((*(*obj).vtbl).base[2]);
+            release(raw_ptr);
+            return Err(windows::core::Error::from_hresult(hr));
+        }
+    }
+
+    let release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 =
+        std::mem::transmute((*(*obj).vtbl).base[2]);
+    release(raw_ptr);
+    Ok(())
+}
