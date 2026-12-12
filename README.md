@@ -11,7 +11,7 @@ Minimalist monochrome Windows audio mixer — per-app volume, `Alt+Wheel` contro
 - **Native Click-Through OSD & Mic Badge**: Lightweight Win32 layered-window volume overlay and optional on-screen "mic muted" indicator badge.
 - **Device Switching**: Switch default playback and capture devices, pin favorite outputs, and cycle playback devices via hotkey (`Ctrl+Alt+S`).
 - **Automatic Voice Ducking**: Automatically attenuates background app volume when voice activity is detected in configured voice apps (`discord.exe`, `telegram.exe`, `teamspeak3.exe`, `ts3client_win64.exe`, `skype.exe`, `zoom.exe`), with adjustable attenuation, threshold, hold duration, and app exclusions.
-- **Global Hotkeys & Tray**: Configurable hotkeys for mixer popup (`Ctrl+Alt+A`), output switch (`Ctrl+Alt+S`), and mic mute (`Ctrl+Alt+M`), single-instance guard, `--minimized` launch flag, and Windows autostart toggle.
+- **Global Hotkeys & Tray**: Bilingual English/Russian UI (live switcher + tray menu), configurable hotkeys for mixer popup (`Ctrl+Alt+A`), output switch (`Ctrl+Alt+S`), and mic mute (`Ctrl+Alt+M`), single-instance guard, `--minimized` launch flag, and Windows autostart toggle.
 
 ## Download
 
@@ -36,7 +36,7 @@ The compiled binary will be at `target/release/monomix.exe`.
 ## Notes
 
 - Designed for Windows 10/11.
-- Current in-app UI labels are in Russian.
+- Supports English and Russian UI (auto-detected from Windows language on first launch, with instant switching in Settings).
 
 ## mono suite
 
