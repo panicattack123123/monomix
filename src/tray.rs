@@ -6,6 +6,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::audio::{AudioCmd, AudioShared};
+use crate::i18n::Lang;
 use crate::win_api::{
     get_foreground_hwnd, hide_hwnd, is_window_visible, show_hwnd_on_cursor_monitor,
 };
@@ -18,6 +19,11 @@ pub enum TrayAction {
 pub struct AppTray {
     tray: TrayIcon,
     rx: Receiver<TrayAction>,
+    item_open: MenuItem,
+    item_switch: MenuItem,
+    item_mic: MenuItem,
+    item_folder: MenuItem,
+    item_quit: MenuItem,
 }
 
 impl AppTray {
@@ -26,13 +32,18 @@ impl AppTray {
         shared: Arc<AudioShared>,
         cmd_tx: Sender<AudioCmd>,
         hwnd: isize,
+        lang: Lang,
     ) -> Result<Self, String> {
         let menu = Menu::new();
-        let item_open = MenuItem::new("Открыть monomix", true, None);
-        let item_switch = MenuItem::new("Переключить вывод", true, None);
-        let item_mic = MenuItem::new("Вкл / выкл микрофон", true, None);
-        let item_folder = MenuItem::new("Папка настроек", true, None);
-        let item_quit = MenuItem::new("Выход", true, None);
+        let item_open = MenuItem::new(lang.pick("Открыть monomix", "Open monomix"), true, None);
+        let item_switch = MenuItem::new(lang.pick("Переключить вывод", "Switch output"), true, None);
+        let item_mic = MenuItem::new(
+            lang.pick("Вкл / выкл микрофон", "Toggle microphone"),
+            true,
+            None,
+        );
+        let item_folder = MenuItem::new(lang.pick("Папка настроек", "Settings folder"), true, None);
+        let item_quit = MenuItem::new(lang.pick("Выход", "Quit"), true, None);
 
         let id_open = item_open.id().clone();
         let id_switch = item_switch.id().clone();
@@ -52,7 +63,7 @@ impl AppTray {
         let icon = Icon::from_rgba(rgba, 32, 32).map_err(|e| e.to_string())?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("monomix — микшер звука")
+            .with_tooltip(lang.pick("monomix — микшер звука", "monomix — audio mixer"))
             .with_icon(icon)
             .build()
             .map_err(|e| e.to_string())?;
@@ -105,7 +116,26 @@ impl AppTray {
             }
         }));
 
-        Ok(Self { tray, rx })
+        Ok(Self {
+            tray,
+            rx,
+            item_open,
+            item_switch,
+            item_mic,
+            item_folder,
+            item_quit,
+        })
+    }
+
+    pub fn set_lang(&self, lang: Lang) {
+        self.item_open.set_text(lang.pick("Открыть monomix", "Open monomix"));
+        self.item_switch.set_text(lang.pick("Переключить вывод", "Switch output"));
+        self.item_mic.set_text(lang.pick("Вкл / выкл микрофон", "Toggle microphone"));
+        self.item_folder.set_text(lang.pick("Папка настроек", "Settings folder"));
+        self.item_quit.set_text(lang.pick("Выход", "Quit"));
+        let _ = self
+            .tray
+            .set_tooltip(Some(lang.pick("monomix — микшер звука", "monomix — audio mixer")));
     }
 
     pub fn set_tooltip(&self, text: &str) {

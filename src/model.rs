@@ -1,3 +1,4 @@
+use crate::i18n::Lang;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -17,11 +18,11 @@ impl WheelModifier {
         WheelModifier::ShiftAlt,
     ];
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self, lang: Lang) -> &'static str {
         match self {
-            WheelModifier::Alt => "Alt + Колёсико",
-            WheelModifier::CtrlAlt => "Ctrl+Alt + Колёсико",
-            WheelModifier::ShiftAlt => "Shift+Alt + Колёсико",
+            WheelModifier::Alt => lang.pick("Alt + Колёсико", "Alt + Wheel"),
+            WheelModifier::CtrlAlt => lang.pick("Ctrl+Alt + Колёсико", "Ctrl+Alt + Wheel"),
+            WheelModifier::ShiftAlt => lang.pick("Shift+Alt + Колёсико", "Shift+Alt + Wheel"),
         }
     }
 
@@ -75,6 +76,10 @@ impl HotkeyBinding {
     ];
 
     pub fn label(&self) -> &'static str {
+        self.label_lang(Lang::Ru)
+    }
+
+    pub fn label_lang(&self, lang: Lang) -> &'static str {
         match self {
             HotkeyBinding::CtrlAltA => "Ctrl+Alt+A",
             HotkeyBinding::CtrlShiftA => "Ctrl+Shift+A",
@@ -87,7 +92,7 @@ impl HotkeyBinding {
             HotkeyBinding::AltM => "Alt+M",
             HotkeyBinding::F9 => "F9",
             HotkeyBinding::F10 => "F10",
-            HotkeyBinding::None => "Выкл",
+            HotkeyBinding::None => lang.pick("Выкл", "Off"),
         }
     }
 
@@ -213,6 +218,8 @@ pub struct MixSettings {
     pub saved_volumes: BTreeMap<String, f32>,
     #[serde(default)]
     pub favorite_outputs: Vec<String>,
+    #[serde(default)]
+    pub lang: Lang,
 }
 
 impl Default for MixSettings {
@@ -238,6 +245,7 @@ impl Default for MixSettings {
             volume_memory_enabled: true,
             saved_volumes: BTreeMap::new(),
             favorite_outputs: Vec::new(),
+            lang: Lang::default(),
         }
     }
 }
@@ -319,10 +327,15 @@ pub struct AudioSnapshot {
     pub voice_peak: f32,
 }
 
+#[allow(dead_code)]
 pub fn friendly_app_name(exe_name: &str) -> String {
+    friendly_app_name_lang(exe_name, Lang::Ru)
+}
+
+pub fn friendly_app_name_lang(exe_name: &str, lang: Lang) -> String {
     let lower = exe_name.trim().to_ascii_lowercase();
     match lower.as_str() {
-        "__system__" => "Системные звуки".to_string(),
+        "__system__" => lang.pick("Системные звуки", "System Sounds").to_string(),
         "cs2.exe" => "CS2".to_string(),
         "dota2.exe" => "Dota 2".to_string(),
         "chrome.exe" => "Chrome".to_string(),

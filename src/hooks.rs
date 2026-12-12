@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::audio::{AudioCmd, AudioShared, UiEvent};
+use crate::i18n::Lang;
 use crate::model::WheelModifier;
 use crate::win_api::{
     get_foreground_hwnd, hide_hwnd, is_window_visible, show_hwnd_on_cursor_monitor, to_wide,
@@ -136,25 +137,31 @@ unsafe fn register_hotkeys(hwnd: HWND, shared: &AudioShared) {
     let _ = UnregisterHotKey(hwnd, HK_SWITCH_OUTPUT);
     let _ = UnregisterHotKey(hwnd, HK_MIC_MUTE);
 
-    let (hk_mix, hk_sw, hk_mic) = shared
+    let (hk_mix, hk_sw, hk_mic, lang) = shared
         .settings
         .lock()
-        .map(|s| (s.hotkey_mixer, s.hotkey_switch_output, s.hotkey_mic_mute))
+        .map(|s| (s.hotkey_mixer, s.hotkey_switch_output, s.hotkey_mic_mute, s.lang))
         .unwrap_or((
             crate::model::HotkeyBinding::CtrlAltA,
             crate::model::HotkeyBinding::CtrlAltS,
             crate::model::HotkeyBinding::CtrlAltM,
+            Lang::default(),
         ));
 
     let mut errors = Vec::new();
     for (id, binding, name) in [
-        (HK_MIXER, hk_mix, "Микшер"),
-        (HK_SWITCH_OUTPUT, hk_sw, "Свитч вывода"),
-        (HK_MIC_MUTE, hk_mic, "Мут микрофона"),
+        (HK_MIXER, hk_mix, lang.pick("Микшер", "Mixer")),
+        (HK_SWITCH_OUTPUT, hk_sw, lang.pick("Свитч вывода", "Output switch")),
+        (HK_MIC_MUTE, hk_mic, lang.pick("Мут микрофона", "Mic mute")),
     ] {
         if let Some((mods, vk)) = binding.win32_mods_vk() {
             if RegisterHotKey(hwnd, id, mods | MOD_NOREPEAT, vk) == 0 {
-                errors.push(format!("{}: {} занят", name, binding.label()));
+                errors.push(format!(
+                    "{}: {} {}",
+                    name,
+                    binding.label_lang(lang),
+                    lang.pick("занят", "in use")
+                ));
             }
         }
     }

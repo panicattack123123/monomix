@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::{spawn_audio_engine, AudioCmd, AudioShared, UiEvent};
 use crate::hooks::{reload_hotkeys, shutdown_hooks, spawn_hooks};
+use crate::i18n::Lang;
 use crate::model::{AudioSnapshot, HotkeyBinding, MixSettings, WheelModifier};
 use crate::osd::{OsdHandle, OsdPayload};
 use crate::tray::{AppTray, TrayAction};
@@ -84,7 +85,12 @@ impl MonomixApp {
         let cmd_tx = spawn_audio_engine(shared.clone(), osd.clone(), cc.egui_ctx.clone());
         spawn_hooks(shared.clone(), cmd_tx.clone(), cc.egui_ctx.clone());
 
-        let tray = AppTray::new(cc.egui_ctx.clone(), shared.clone(), cmd_tx.clone(), hwnd).ok();
+        let init_lang = shared
+            .settings
+            .lock()
+            .map(|s| s.lang)
+            .unwrap_or_default();
+        let tray = AppTray::new(cc.egui_ctx.clone(), shared.clone(), cmd_tx.clone(), hwnd, init_lang).ok();
         let autostart_cached = is_autostart_enabled();
 
         let guard = Arc::new(instance_guard);
@@ -182,14 +188,20 @@ impl MonomixApp {
         if self.last_tooltip_update.elapsed() >= Duration::from_secs(2) {
             self.last_tooltip_update = Instant::now();
             if let Some(ref tray) = self.tray {
+                let lang = self
+                    .shared
+                    .settings
+                    .lock()
+                    .map(|s| s.lang)
+                    .unwrap_or_default();
                 if let Ok(snap) = self.shared.snapshot.lock() {
                     let vol_pct = (snap.master_volume * 100.0).round() as u8;
                     let mic_state = if !snap.has_mic {
-                        "нет микро"
+                        lang.pick("нет микро", "no mic")
                     } else if snap.mic_muted {
-                        "микро: ВЫКЛ"
+                        lang.pick("микро: ВЫКЛ", "mic: OFF")
                     } else {
-                        "микро: ВКЛ"
+                        lang.pick("микро: ВКЛ", "mic: ON")
                     };
                     let tip = format!(
                         "monomix · {}% · {} · {}",
@@ -254,17 +266,19 @@ impl MonomixApp {
 
                     ui.add_space(10.0);
 
-                    self.nav_pill(ui, Tab::Mixer, "Микшер");
-                    self.nav_pill(ui, Tab::Devices, "Устройства");
+                    let lang = settings.lang;
+                    self.nav_pill(ui, Tab::Mixer, lang.pick("Микшер", "Mixer"));
+                    self.nav_pill(ui, Tab::Devices, lang.pick("Устройства", "Devices"));
+                    let duck_word = lang.pick("Дакинг", "Ducking");
                     let duck_lbl = if snap.ducking_active {
-                        "Дакинг ●"
+                        format!("{} ●", duck_word)
                     } else if settings.ducking_enabled {
-                        "Дакинг (ON)"
+                        format!("{} (ON)", duck_word)
                     } else {
-                        "Дакинг"
+                        duck_word.to_string()
                     };
-                    self.nav_pill(ui, Tab::Ducking, duck_lbl);
-                    self.nav_pill(ui, Tab::Settings, "Настройки");
+                    self.nav_pill(ui, Tab::Ducking, &duck_lbl);
+                    self.nav_pill(ui, Tab::Settings, lang.pick("Настройки", "Settings"));
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let close_btn = ui.add(
@@ -278,7 +292,10 @@ impl MonomixApp {
                             .rounding(Rounding::same(6.0))
                             .min_size(Vec2::new(28.0, 24.0)),
                         );
-                        if close_btn.on_hover_text("Свернуть в трей (Esc)").clicked() {
+                        if close_btn
+                            .on_hover_text(lang.pick("Свернуть в трей (Esc)", "Minimize to tray (Esc)"))
+                            .clicked()
+                        {
                             self.set_visible(ctx, false);
                         }
 
@@ -297,7 +314,10 @@ impl MonomixApp {
                             .rounding(Rounding::same(6.0))
                             .min_size(Vec2::new(36.0, 24.0)),
                         );
-                        if pin_btn.on_hover_text("Поверх всех окон").clicked() {
+                        if pin_btn
+                            .on_hover_text(lang.pick("Поверх всех окон", "Always on top"))
+                            .clicked()
+                        {
                             let next = !is_pinned;
                             self.shared.pinned.store(next, Ordering::Relaxed);
                             set_hwnd_topmost(self.hwnd, next);
@@ -344,6 +364,7 @@ impl MonomixApp {
     }
 
     fn render_mixer_tab(&mut self, ui: &mut egui::Ui, snap: &AudioSnapshot, settings: &MixSettings) {
+        let lang = settings.lang;
         // Master & Mic Cards side-by-side
         let avail_w = ui.available_width();
         let half_w = ((avail_w - 10.0) * 0.5).floor();
@@ -363,7 +384,7 @@ impl MonomixApp {
                             ui.set_width(half_w - 26.0);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("ВЫВОД")
+                                    RichText::new(lang.pick("ВЫВОД", "OUTPUT"))
                                         .font(FontId::new(10.5, FontFamily::Monospace))
                                         .color(TEXT_MUTED),
                                 );
@@ -372,7 +393,7 @@ impl MonomixApp {
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new("Свитч")
+                                                    RichText::new(lang.pick("Свитч", "Switch"))
                                                         .font(FontId::new(10.5, FontFamily::Monospace))
                                                         .color(TEXT_SECONDARY),
                                                 )
@@ -380,7 +401,10 @@ impl MonomixApp {
                                                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                                 .rounding(Rounding::same(5.0)),
                                             )
-                                            .on_hover_text("Переключить устройство вывода")
+                                            .on_hover_text(lang.pick(
+                                                "Переключить устройство вывода",
+                                                "Switch output device",
+                                            ))
                                             .clicked()
                                         {
                                             let _ = self.cmd_tx.send(AudioCmd::CyclePlaybackDevice {
@@ -481,7 +505,7 @@ impl MonomixApp {
                             ui.set_width(half_w - 26.0);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("МИКРОФОН")
+                                    RichText::new(lang.pick("МИКРОФОН", "MICROPHONE"))
                                         .font(FontId::new(10.5, FontFamily::Monospace))
                                         .color(TEXT_MUTED),
                                 );
@@ -509,8 +533,11 @@ impl MonomixApp {
                             if !snap.has_mic {
                                 ui.add_space(10.0);
                                 ui.label(
-                                    RichText::new("Микрофон не подключён")
-                                        .color(TEXT_MUTED),
+                                    RichText::new(lang.pick(
+                                        "Микрофон не подключён",
+                                        "No microphone connected",
+                                    ))
+                                    .color(TEXT_MUTED),
                                 );
                             } else {
                                 ui.label(
@@ -572,16 +599,18 @@ impl MonomixApp {
         // App Sessions Header
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("ПРИЛОЖЕНИЯ")
+                RichText::new(lang.pick("ПРИЛОЖЕНИЯ", "APPLICATIONS"))
                     .font(FontId::new(11.0, FontFamily::Monospace))
                     .color(TEXT_MUTED),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} активн. · {} поверх любого окна",
+                        "{} {} · {} {}",
                         snap.sessions.len(),
-                        settings.wheel_modifier.label()
+                        lang.pick("активн.", "active"),
+                        settings.wheel_modifier.label(lang),
+                        lang.pick("поверх любого окна", "over any window")
                     ))
                     .font(FontId::new(11.0, FontFamily::Monospace))
                     .color(TEXT_MUTED),
@@ -604,8 +633,11 @@ impl MonomixApp {
                 if snap.sessions.is_empty() {
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new("Пока ни одно приложение не воспроизводит звук")
-                                .color(TEXT_MUTED),
+                            RichText::new(lang.pick(
+                                "Пока ни одно приложение не воспроизводит звук",
+                                "No applications are playing audio right now",
+                            ))
+                            .color(TEXT_MUTED),
                         );
                     });
                 } else {
@@ -722,9 +754,10 @@ impl MonomixApp {
                                                             .rounding(Rounding::same(5.0))
                                                             .min_size(Vec2::new(36.0, 22.0)),
                                                         )
-                                                        .on_hover_text(
+                                                        .on_hover_text(lang.pick(
                                                             "Запомнить громкость: восстанавливать при каждом запуске",
-                                                        )
+                                                            "Remember volume: restore automatically on launch",
+                                                        ))
                                                         .clicked()
                                                     {
                                                         if let Ok(mut s) = self.shared.settings.lock()
@@ -765,6 +798,7 @@ impl MonomixApp {
         snap: &AudioSnapshot,
         settings: &MixSettings,
     ) {
+        let lang = settings.lang;
         let total_w = ui.available_width();
         let half_w = ((total_w - 10.0) * 0.5).floor();
         let avail_h = ui.available_height();
@@ -785,15 +819,18 @@ impl MonomixApp {
                             ui.set_width(half_w - 26.0);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("УСТРОЙСТВА ВЫВОДА")
+                                    RichText::new(lang.pick("УСТРОЙСТВА ВЫВОДА", "OUTPUT DEVICES"))
                                         .font(FontId::new(11.0, FontFamily::Monospace))
                                         .color(TEXT_MUTED),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
-                                        RichText::new("★ — в быстрый свитч")
-                                            .font(FontId::new(10.5, FontFamily::Proportional))
-                                            .color(TEXT_MUTED),
+                                        RichText::new(lang.pick(
+                                            "★ — в быстрый свитч",
+                                            "★ — quick switch list",
+                                        ))
+                                        .font(FontId::new(10.5, FontFamily::Proportional))
+                                        .color(TEXT_MUTED),
                                     );
                                 });
                             });
@@ -834,9 +871,10 @@ impl MonomixApp {
                                                             .fill(Color32::TRANSPARENT)
                                                             .stroke(Stroke::NONE),
                                                         )
-                                                        .on_hover_text(
+                                                        .on_hover_text(lang.pick(
                                                             "Добавить в быстрый свитч (Ctrl+Alt+S)",
-                                                        )
+                                                            "Add to quick switch (Ctrl+Alt+S)",
+                                                        ))
                                                         .clicked()
                                                     {
                                                         if let Ok(mut s) =
@@ -913,7 +951,7 @@ impl MonomixApp {
                             ui.set_min_height(avail_h - 26.0);
                             ui.set_width(half_w - 26.0);
                             ui.label(
-                                RichText::new("МИКРОФОНЫ / ВВОД")
+                                RichText::new(lang.pick("МИКРОФОНЫ / ВВОД", "MICROPHONES / INPUT"))
                                     .font(FontId::new(11.0, FontFamily::Monospace))
                                     .color(TEXT_MUTED),
                             );
@@ -985,6 +1023,7 @@ impl MonomixApp {
         settings_in: &MixSettings,
     ) {
         let mut settings = settings_in.clone();
+        let lang = settings.lang;
         let mut changed = false;
 
         egui::ScrollArea::vertical()
@@ -1008,15 +1047,19 @@ impl MonomixApp {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new("AUTO-DUCKING (ПРИГЛУШЕНИЕ ПРИ ВОЙСЕ)")
-                                        .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                    RichText::new(lang.pick(
+                                        "AUTO-DUCKING (ПРИГЛУШЕНИЕ ПРИ ВОЙСЕ)",
+                                        "AUTO-DUCKING (LOWER ON VOICE)",
+                                    ))
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
                                 );
                                 ui.add_space(2.0);
                                 ui.label(
-                                    RichText::new(
+                                    RichText::new(lang.pick(
                                         "Когда кто-то говорит в Discord/Telegram, музыка, браузер и игры плавно приглушаются.",
-                                    )
+                                        "Smoothly lowers music, browsers, and games when someone speaks in Discord/Telegram.",
+                                    ))
                                     .font(FontId::new(12.5, FontFamily::Proportional))
                                     .color(TEXT_SECONDARY),
                                 );
@@ -1024,9 +1067,9 @@ impl MonomixApp {
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let lbl = if settings.ducking_enabled {
-                                    "ВКЛ"
+                                    lang.pick("ВКЛ", "ON")
                                 } else {
-                                    "ВЫКЛ"
+                                    lang.pick("ВЫКЛ", "OFF")
                                 };
                                 if ui
                                     .add(
@@ -1062,9 +1105,9 @@ impl MonomixApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(if snap.ducking_active {
-                                    "Статус: ПРИГЛУШЕНО"
+                                    lang.pick("Статус: ПРИГЛУШЕНО", "Status: DUCKED")
                                 } else {
-                                    "Сигнал войса:"
+                                    lang.pick("Сигнал войса:", "Voice level:")
                                 })
                                 .font(FontId::new(11.5, FontFamily::Monospace))
                                 .color(if snap.ducking_active {
@@ -1114,7 +1157,7 @@ impl MonomixApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("ПАРАМЕТРЫ")
+                            RichText::new(lang.pick("ПАРАМЕТРЫ", "PARAMETERS"))
                                 .font(FontId::new(11.0, FontFamily::Monospace))
                                 .color(TEXT_MUTED),
                         );
@@ -1123,8 +1166,11 @@ impl MonomixApp {
                         let mut lvl = settings.ducking_level_pct as f32;
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Громкость фона при дакинге:")
-                                    .color(TEXT_SECONDARY),
+                                RichText::new(lang.pick(
+                                    "Громкость фона при дакинге:",
+                                    "Background volume when ducked:",
+                                ))
+                                .color(TEXT_SECONDARY),
                             );
                             if ui
                                 .add(
@@ -1142,14 +1188,17 @@ impl MonomixApp {
                         let mut hold = settings.ducking_hold_ms as f32;
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Задержка возврата (Hold):")
-                                    .color(TEXT_SECONDARY),
+                                RichText::new(lang.pick(
+                                    "Задержка возврата (Hold):",
+                                    "Release delay (Hold):",
+                                ))
+                                .color(TEXT_SECONDARY),
                             );
                             if ui
                                 .add(
                                     egui::Slider::new(&mut hold, 400.0..=3500.0)
                                         .step_by(100.0)
-                                        .suffix(" мс"),
+                                        .suffix(lang.pick(" мс", " ms")),
                                 )
                                 .changed()
                             {
@@ -1161,8 +1210,11 @@ impl MonomixApp {
                         let mut thresh = settings.ducking_threshold * 100.0;
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Порог срабатывания:")
-                                    .color(TEXT_SECONDARY),
+                                RichText::new(lang.pick(
+                                    "Порог срабатывания:",
+                                    "Trigger threshold:",
+                                ))
+                                .color(TEXT_SECONDARY),
                             );
                             if ui
                                 .add(
@@ -1189,9 +1241,12 @@ impl MonomixApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("ПРОГРАММЫ ВОЙСА (ТРИГГЕРЫ ДАКИНГА)")
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                            RichText::new(lang.pick(
+                                "ПРОГРАММЫ ВОЙСА (ТРИГГЕРЫ ДАКИНГА)",
+                                "VOICE APPS (DUCKING TRIGGERS)",
+                            ))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
                         );
                         ui.add_space(6.0);
 
@@ -1241,7 +1296,8 @@ impl MonomixApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Добавить").color(TEXT_PRIMARY),
+                                        RichText::new(lang.pick("Добавить", "Add"))
+                                            .color(TEXT_PRIMARY),
                                     )
                                     .fill(BG_SURFACE)
                                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -1270,6 +1326,8 @@ impl MonomixApp {
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui, settings_in: &MixSettings) {
         let mut settings = settings_in.clone();
+        let lang = settings.lang;
+        let mut lang_changed_to: Option<Lang> = None;
         let mut changed = false;
         let mut reload_hk = false;
 
@@ -1283,6 +1341,47 @@ impl MonomixApp {
         egui::ScrollArea::vertical()
             .id_salt("mix_settings_scroll")
             .show(ui, |ui| {
+                // Interface language card
+                Frame::none()
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin::same(14.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(lang.pick("ЯЗЫК ИНТЕРФЕЙСА", "INTERFACE LANGUAGE"))
+                                .font(FontId::new(11.0, FontFamily::Monospace))
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            for l in Lang::ALL {
+                                let active = settings.lang == l;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(l.display_name())
+                                                .font(FontId::new(12.0, FontFamily::Proportional))
+                                                .color(if active { BG_CANVAS } else { TEXT_PRIMARY }),
+                                        )
+                                        .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .rounding(Rounding::same(6.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    settings.lang = l;
+                                    changed = true;
+                                    lang_changed_to = Some(l);
+                                    reload_hk = true;
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+
                 // Wheel control card
                 Frame::none()
                     .fill(BG_CARD)
@@ -1292,16 +1391,22 @@ impl MonomixApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("КОЛЁСИКОМ ПО АКТИВНОМУ ОКНУ")
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                            RichText::new(lang.pick(
+                                "КОЛЁСИКОМ ПО АКТИВНОМУ ОКНУ",
+                                "SCROLL WHEEL OVER ACTIVE WINDOW",
+                            ))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
                         );
                         ui.add_space(6.0);
 
                         if ui
                             .checkbox(
                                 &mut settings.wheel_enabled,
-                                "Крутить громкость активного окна поверх игр и браузера",
+                                lang.pick(
+                                    "Крутить громкость активного окна поверх игр и браузера",
+                                    "Adjust foreground app volume over games & browsers",
+                                ),
                             )
                             .changed()
                         {
@@ -1310,7 +1415,10 @@ impl MonomixApp {
                         if ui
                             .checkbox(
                                 &mut settings.wheel_fallback_master,
-                                "Если у активного окна нет звука — регулировать общую громкость",
+                                lang.pick(
+                                    "Если у активного окна нет звука — регулировать общую громкость",
+                                    "Fallback to master volume if active window has no audio",
+                                ),
                             )
                             .changed()
                         {
@@ -1319,13 +1427,16 @@ impl MonomixApp {
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Модификатор:").color(TEXT_SECONDARY));
+                            ui.label(
+                                RichText::new(lang.pick("Модификатор:", "Modifier:"))
+                                    .color(TEXT_SECONDARY),
+                            );
                             for m in WheelModifier::ALL {
                                 let active = settings.wheel_modifier == m;
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(m.label())
+                                            RichText::new(m.label(lang))
                                                 .font(FontId::new(11.5, FontFamily::Monospace))
                                                 .color(if active { BG_CANVAS } else { TEXT_PRIMARY }),
                                         )
@@ -1343,7 +1454,10 @@ impl MonomixApp {
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Шаг за прокрут:").color(TEXT_SECONDARY));
+                            ui.label(
+                                RichText::new(lang.pick("Шаг за прокрут:", "Step per tick:"))
+                                    .color(TEXT_SECONDARY),
+                            );
                             for step in [2u8, 5, 10] {
                                 let active = settings.wheel_step_pct == step;
                                 if ui
@@ -1377,7 +1491,7 @@ impl MonomixApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("ГЛОБАЛЬНЫЕ ХОТКЕИ")
+                            RichText::new(lang.pick("ГЛОБАЛЬНЫЕ ХОТКЕИ", "GLOBAL HOTKEYS"))
                                 .font(FontId::new(11.0, FontFamily::Monospace))
                                 .color(TEXT_MUTED),
                         );
@@ -1385,29 +1499,32 @@ impl MonomixApp {
 
                         hotkey_row(
                             ui,
-                            "Открыть микшер:",
+                            lang.pick("Открыть микшер:", "Toggle mixer:"),
                             &HotkeyBinding::MIXER_OPTIONS,
                             &mut settings.hotkey_mixer,
                             &mut changed,
                             &mut reload_hk,
+                            lang,
                         );
                         ui.add_space(4.0);
                         hotkey_row(
                             ui,
-                            "Свитч Наушники/Колонки:",
+                            lang.pick("Свитч Наушники/Колонки:", "Switch output device:"),
                             &HotkeyBinding::SWITCH_OPTIONS,
                             &mut settings.hotkey_switch_output,
                             &mut changed,
                             &mut reload_hk,
+                            lang,
                         );
                         ui.add_space(4.0);
                         hotkey_row(
                             ui,
-                            "Мут микрофона:",
+                            lang.pick("Мут микрофона:", "Mute microphone:"),
                             &HotkeyBinding::MIC_OPTIONS,
                             &mut settings.hotkey_mic_mute,
                             &mut changed,
                             &mut reload_hk,
+                            lang,
                         );
 
                         if !hk_errors.is_empty() {
@@ -1433,51 +1550,90 @@ impl MonomixApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
-                            RichText::new("ИНТЕРФЕЙС И СИСТЕМА")
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                            RichText::new(lang.pick(
+                                "ИНТЕРФЕЙС И СИСТЕМА",
+                                "INTERFACE & SYSTEM",
+                            ))
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
                         );
                         ui.add_space(8.0);
 
                         if ui
-                            .checkbox(&mut settings.osd_enabled, "Показывать монохромный OSD при кручении громкости и свитче")
+                            .checkbox(
+                                &mut settings.osd_enabled,
+                                lang.pick(
+                                    "Показывать монохромный OSD при кручении громкости и свитче",
+                                    "Show monochrome OSD on volume scroll & device switch",
+                                ),
+                            )
                             .changed()
                         {
                             changed = true;
                         }
                         if ui
-                            .checkbox(&mut settings.mic_muted_badge, "Показывать точку-индикатор MIC OFF в углу, пока микрофон замьючен")
+                            .checkbox(
+                                &mut settings.mic_muted_badge,
+                                lang.pick(
+                                    "Показывать точку-индикатор MIC OFF в углу, пока микрофон замьючен",
+                                    "Show corner MIC OFF badge while microphone is muted",
+                                ),
+                            )
                             .changed()
                         {
                             changed = true;
                         }
                         if ui
-                            .checkbox(&mut settings.sound_feedback, "Тихий звуковой сигнал при свитче вывода и муте микрофона")
+                            .checkbox(
+                                &mut settings.sound_feedback,
+                                lang.pick(
+                                    "Тихий звуковой сигнал при свитче вывода и муте микрофона",
+                                    "Subtle audio chime on device switch and mic mute",
+                                ),
+                            )
                             .changed()
                         {
                             changed = true;
                         }
                         if ui
-                            .checkbox(&mut settings.volume_memory_enabled, "Память громкости (удерживать сохранённые уровни LOCK)")
+                            .checkbox(
+                                &mut settings.volume_memory_enabled,
+                                lang.pick(
+                                    "Память громкости (удерживать сохранённые уровни LOCK)",
+                                    "Volume memory (restore LOCKed per-app levels)",
+                                ),
+                            )
                             .changed()
                         {
                             changed = true;
                         }
                         if ui
-                            .checkbox(&mut settings.auto_hide_on_blur, "Скрывать окно микшера при клике вне него")
+                            .checkbox(
+                                &mut settings.auto_hide_on_blur,
+                                lang.pick(
+                                    "Скрывать окно микшера при клике вне него",
+                                    "Hide mixer window when clicking outside",
+                                ),
+                            )
                             .changed()
                         {
                             changed = true;
                         }
                         if ui
-                            .checkbox(&mut self.autostart_cached, "Запускать вместе с Windows (свёрнутым в трей)")
+                            .checkbox(
+                                &mut self.autostart_cached,
+                                lang.pick(
+                                    "Запускать вместе с Windows (свёрнутым в трей)",
+                                    "Launch with Windows (minimized to tray)",
+                                ),
+                            )
                             .changed()
                         {
                             match set_autostart(self.autostart_cached) {
                                 Ok(()) => self.show_toast(if self.autostart_cached {
-                                    "Автозапуск включён"
+                                    lang.pick("Автозапуск включён", "Autostart enabled")
                                 } else {
-                                    "Автозапуск отключён"
+                                    lang.pick("Автозапуск отключён", "Autostart disabled")
                                 }),
                                 Err(e) => {
                                     self.autostart_cached = is_autostart_enabled();
@@ -1491,7 +1647,8 @@ impl MonomixApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Тест OSD").color(TEXT_PRIMARY),
+                                        RichText::new(lang.pick("Тест OSD", "Test OSD"))
+                                            .color(TEXT_PRIMARY),
                                     )
                                     .fill(BG_SURFACE)
                                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -1500,7 +1657,9 @@ impl MonomixApp {
                                 .clicked()
                             {
                                 self.osd.show(OsdPayload::Volume {
-                                    title: "monomix · Проверка OSD".to_string(),
+                                    title: lang
+                                        .pick("monomix · Проверка OSD", "monomix · OSD Test")
+                                        .to_string(),
                                     percent: 65,
                                     muted: false,
                                 });
@@ -1509,7 +1668,11 @@ impl MonomixApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Папка настроек").color(TEXT_PRIMARY),
+                                        RichText::new(lang.pick(
+                                            "Папка настроек",
+                                            "Settings folder",
+                                        ))
+                                        .color(TEXT_PRIMARY),
                                     )
                                     .fill(BG_SURFACE)
                                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -1527,7 +1690,8 @@ impl MonomixApp {
                                     .add(
                                         egui::Button::new(
                                             RichText::new(format!(
-                                                "Сбросить LOCK ({})",
+                                                "{} ({})",
+                                                lang.pick("Сбросить LOCK", "Reset LOCK"),
                                                 settings.saved_volumes.len()
                                             ))
                                             .color(TEXT_SECONDARY),
@@ -1540,7 +1704,10 @@ impl MonomixApp {
                                 {
                                     settings.saved_volumes.clear();
                                     changed = true;
-                                    self.show_toast("Сохранённые громкости сброшены");
+                                    self.show_toast(lang.pick(
+                                        "Сохранённые громкости сброшены",
+                                        "Saved volumes cleared",
+                                    ));
                                 }
                             }
                         });
@@ -1551,6 +1718,12 @@ impl MonomixApp {
             if let Ok(mut s) = self.shared.settings.lock() {
                 *s = settings;
                 self.shared.mark_dirty();
+            }
+            if let Some(new_lang) = lang_changed_to {
+                if let Some(ref tray) = self.tray {
+                    tray.set_lang(new_lang);
+                }
+                self.last_tooltip_update = Instant::now() - Duration::from_secs(20);
             }
             self.shared.sync_fast_hook_flags();
             if reload_hk {
@@ -1567,6 +1740,7 @@ fn hotkey_row(
     current: &mut HotkeyBinding,
     changed: &mut bool,
     reload_hk: &mut bool,
+    lang: Lang,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.allocate_ui_with_layout(
@@ -1581,7 +1755,7 @@ fn hotkey_row(
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new(opt.label())
+                        RichText::new(opt.label_lang(lang))
                             .font(FontId::new(11.0, FontFamily::Monospace))
                             .color(if active { BG_CANVAS } else { TEXT_PRIMARY }),
                     )

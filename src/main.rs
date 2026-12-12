@@ -2,6 +2,7 @@
 
 mod audio;
 mod hooks;
+mod i18n;
 mod model;
 mod osd;
 mod tray;

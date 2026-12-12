@@ -17,7 +17,10 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
 
-use crate::model::{friendly_app_name, AppSessionInfo, AudioDeviceInfo, AudioSnapshot, MixSettings};
+use crate::i18n::Lang;
+use crate::model::{
+    friendly_app_name_lang, AppSessionInfo, AudioDeviceInfo, AudioSnapshot, MixSettings,
+};
 use crate::osd::{OsdHandle, OsdPayload};
 use crate::win_api::{
     build_tone_wav, get_foreground_pid_and_exe, get_process_exe_name, play_wav, to_wide,
@@ -292,7 +295,11 @@ fn restore_all_ducked(duck: &mut DuckState) {
     duck.last_voice_at = None;
 }
 
-unsafe fn enumerate_devices(data_flow: windows::Win32::Media::Audio::EDataFlow, default_id: &str) -> Vec<AudioDeviceInfo> {
+unsafe fn enumerate_devices(
+    data_flow: windows::Win32::Media::Audio::EDataFlow,
+    default_id: &str,
+    lang: Lang,
+) -> Vec<AudioDeviceInfo> {
     let mut list = Vec::new();
     let Ok(en) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
         return list;
@@ -304,7 +311,9 @@ unsafe fn enumerate_devices(data_flow: windows::Win32::Media::Audio::EDataFlow, 
     for i in 0..count {
         if let Ok(dev) = col.Item(i) {
             let id = device_id(&dev).unwrap_or_default();
-            let name = device_friendly_name(&dev).unwrap_or_else(|| format!("Устройство {}", i + 1));
+            let name = device_friendly_name(&dev).unwrap_or_else(|| {
+                format!("{} {}", lang.pick("Устройство", "Device"), i + 1)
+            });
             if !id.is_empty() {
                 list.push(AudioDeviceInfo {
                     is_default: id == default_id,
@@ -395,7 +404,8 @@ unsafe fn poll_wasapi_and_tick(
     // Master playback endpoint
     if let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eConsole) {
         snap.master_id = device_id(&dev).unwrap_or_default();
-        snap.master_name = device_friendly_name(&dev).unwrap_or_else(|| "Динамики".to_string());
+        snap.master_name = device_friendly_name(&dev)
+            .unwrap_or_else(|| settings.lang.pick("Динамики", "Speakers").to_string());
         if let Ok(ep) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
             snap.master_volume = ep.GetMasterVolumeLevelScalar().unwrap_or(1.0);
             snap.master_muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
@@ -411,7 +421,8 @@ unsafe fn poll_wasapi_and_tick(
     {
         snap.has_mic = true;
         snap.mic_id = device_id(&mic_dev).unwrap_or_default();
-        snap.mic_name = device_friendly_name(&mic_dev).unwrap_or_else(|| "Микрофон".to_string());
+        snap.mic_name = device_friendly_name(&mic_dev)
+            .unwrap_or_else(|| settings.lang.pick("Микрофон", "Microphone").to_string());
         if let Ok(ep) = mic_dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
             snap.mic_volume = ep.GetMasterVolumeLevelScalar().unwrap_or(1.0);
             snap.mic_muted = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
@@ -422,8 +433,8 @@ unsafe fn poll_wasapi_and_tick(
     }
 
     if force_dev_scan || cached_playback_devs.is_empty() {
-        *cached_playback_devs = enumerate_devices(eRender, &snap.master_id);
-        *cached_capture_devs = enumerate_devices(eCapture, &snap.mic_id);
+        *cached_playback_devs = enumerate_devices(eRender, &snap.master_id, settings.lang);
+        *cached_capture_devs = enumerate_devices(eCapture, &snap.mic_id, settings.lang);
         *last_dev_scan = Instant::now();
     } else {
         for d in cached_playback_devs.iter_mut() {
@@ -463,7 +474,7 @@ unsafe fn poll_wasapi_and_tick(
         }
 
         let entry = grouped.entry(s.key.clone()).or_insert_with(|| Agg {
-            display_name: friendly_app_name(&s.key),
+            display_name: friendly_app_name_lang(&s.key, settings.lang),
             vol: cur_vol,
             muted: cur_mute,
             peak: 0.0,
@@ -620,14 +631,20 @@ fn handle_cmd(
                     if from_hotkey && settings.osd_enabled {
                         osd.show(OsdPayload::Notice {
                             title: if next_muted {
-                                "Микрофон выключен".to_string()
+                                settings
+                                    .lang
+                                    .pick("Микрофон выключен", "Microphone muted")
+                                    .to_string()
                             } else {
-                                "Микрофон включён".to_string()
+                                settings
+                                    .lang
+                                    .pick("Микрофон включён", "Microphone unmuted")
+                                    .to_string()
                             },
                             subtitle: if next_muted {
-                                "MUTE активен".to_string()
+                                settings.lang.pick("MUTE активен", "MUTE active").to_string()
                             } else {
-                                "Запись активна".to_string()
+                                settings.lang.pick("Запись активна", "Input active").to_string()
                             },
                             accent_muted: next_muted,
                         });
@@ -695,9 +712,14 @@ fn handle_cmd(
                                 .find(|d| d.id == id)
                                 .map(|d| d.name.clone())
                         })
-                        .unwrap_or_else(|| "Устройство переключено".to_string());
+                        .unwrap_or_else(|| {
+                            settings
+                                .lang
+                                .pick("Устройство переключено", "Device switched")
+                                .to_string()
+                        });
                     osd.show(OsdPayload::Notice {
-                        title: "Вывод звука".to_string(),
+                        title: settings.lang.pick("Вывод звука", "Audio Output").to_string(),
                         subtitle: name,
                         accent_muted: false,
                     });
@@ -734,7 +756,7 @@ fn handle_cmd(
                     if set_default_audio_endpoint(&next_dev.id).is_ok() {
                         if settings.osd_enabled {
                             osd.show(OsdPayload::Notice {
-                                title: "Вывод звука".to_string(),
+                                title: settings.lang.pick("Вывод звука", "Audio Output").to_string(),
                                 subtitle: next_dev.name.clone(),
                                 accent_muted: false,
                             });
@@ -805,7 +827,7 @@ unsafe fn adjust_foreground_app(
 
             if settings.osd_enabled {
                 osd.show(OsdPayload::Volume {
-                    title: friendly_app_name(&key),
+                    title: friendly_app_name_lang(&key, settings.lang),
                     percent: (new_vol * 100.0).round() as u8,
                     muted: final_muted || new_vol <= 0.001,
                 });
@@ -828,7 +850,10 @@ unsafe fn adjust_foreground_app(
             }
             if settings.osd_enabled {
                 osd.show(OsdPayload::Volume {
-                    title: "Общая громкость".to_string(),
+                    title: settings
+                        .lang
+                        .pick("Общая громкость", "Master Volume")
+                        .to_string(),
                     percent: (next * 100.0).round() as u8,
                     muted: muted || next <= 0.001,
                 });
