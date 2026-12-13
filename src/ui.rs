@@ -1,8 +1,12 @@
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Frame, Id,
-    Key, Layout, Margin, Rect, ResizeDirection, RichText, Rounding, Sense, Stroke, Vec2,
-    ViewportCommand,
+    self, Align, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Key, Layout, Margin, Rect,
+    RichText, Rounding, Sense, Stroke, Vec2, ViewportCommand,
 };
+use mono_core::theme::{
+    clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS, BG_CARD,
+    BG_HOVER, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+};
+use mono_core::updater::{open_url, UpdaterHandle};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
@@ -15,25 +19,12 @@ use crate::i18n::Lang;
 use crate::model::{AudioSnapshot, HotkeyBinding, MixSettings, WheelModifier};
 use crate::osd::{OsdHandle, OsdPayload};
 use crate::tray::{AppTray, TrayAction};
-use crate::updater::{open_url, UpdaterHandle};
 use crate::win_api::{
     apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, is_window_visible,
     park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart, set_hwnd_topmost,
     show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, stop_wav, wake_hidden_hwnd,
     SingleInstanceGuard,
 };
-
-// Monochrome Glass Palette
-const BG_CANVAS: Color32 = Color32::from_rgb(9, 9, 11); // #09090B
-const BG_CARD: Color32 = Color32::from_rgb(17, 17, 20); // #111114
-const BG_SURFACE: Color32 = Color32::from_rgb(24, 24, 27); // #18181B
-const BG_HOVER: Color32 = Color32::from_rgb(34, 34, 39); // #222227
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 34, 40);
-const BORDER_STRONG: Color32 = Color32::from_rgb(60, 60, 70);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(250, 250, 250); // #FAFAFA
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(161, 161, 170); // #A1A1AA
-const TEXT_MUTED: Color32 = Color32::from_rgb(113, 113, 122); // #71717A
-const BAR_EMPTY: Color32 = Color32::from_rgb(28, 28, 33);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -74,7 +65,11 @@ impl MonomixApp {
         instance_guard: SingleInstanceGuard,
         start_minimized: bool,
     ) -> Self {
-        configure_fonts_and_style(&cc.egui_ctx);
+        configure_fonts_and_style(
+            &cc.egui_ctx,
+            include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+            include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+        );
 
         let hwnd = cc
             .window_handle()
@@ -2281,7 +2276,7 @@ fn monochrome_slider(
 
 impl eframe::App for MonomixApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        BG_CANVAS.to_normalized_gamma_f32()
+        clear_color()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2466,82 +2461,6 @@ impl eframe::App for MonomixApp {
             ctx.request_repaint();
         } else if is_vis && self.shared.visible.load(Ordering::Relaxed) {
             ctx.request_repaint_after(Duration::from_millis(45));
-        }
-    }
-}
-
-fn configure_fonts_and_style(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        "inter".to_owned(),
-        FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")).into(),
-    );
-    fonts.font_data.insert(
-        "jetbrains".to_owned(),
-        FontData::from_static(include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf")).into(),
-    );
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "inter".to_owned());
-    fonts
-        .families
-        .entry(FontFamily::Monospace)
-        .or_default()
-        .insert(0, "jetbrains".to_owned());
-    ctx.set_fonts(fonts);
-
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_CANVAS;
-    visuals.panel_fill = BG_CANVAS;
-    visuals.extreme_bg_color = BG_CARD;
-    visuals.faint_bg_color = BG_SURFACE;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
-    visuals.widgets.inactive.bg_fill = BG_SURFACE;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.hovered.bg_fill = BG_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(45, 45, 52);
-    visuals.selection.bg_fill = Color32::from_rgb(240, 240, 245);
-    visuals.selection.stroke = Stroke::new(1.0_f32, BG_CANVAS);
-    visuals.window_rounding = Rounding::same(12.0);
-    ctx.set_visuals(visuals);
-}
-
-fn handle_frameless_resize(ctx: &egui::Context) {
-    let rect = ctx.screen_rect();
-    let border = 6.0;
-    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
-    let primary_down = ctx.input(|i| i.pointer.primary_pressed());
-
-    if let Some(pos) = pointer_pos {
-        let left = pos.x < rect.left() + border;
-        let right = pos.x > rect.right() - border;
-        let top = pos.y < rect.top() + border;
-        let bottom = pos.y > rect.bottom() - border;
-
-        let dir = match (left, right, top, bottom) {
-            (true, false, true, false) => Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe)),
-            (false, true, true, false) => Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw)),
-            (true, false, false, true) => Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw)),
-            (false, true, false, true) => Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe)),
-            (true, false, false, false) => Some((ResizeDirection::West, CursorIcon::ResizeHorizontal)),
-            (false, true, false, false) => Some((ResizeDirection::East, CursorIcon::ResizeHorizontal)),
-            (false, false, true, false) => Some((ResizeDirection::North, CursorIcon::ResizeVertical)),
-            (false, false, false, true) => Some((ResizeDirection::South, CursorIcon::ResizeVertical)),
-            _ => None,
-        };
-
-        if let Some((resize_dir, cursor)) = dir {
-            ctx.set_cursor_icon(cursor);
-            if primary_down {
-                ctx.send_viewport_cmd(ViewportCommand::BeginResize(resize_dir));
-            }
         }
     }
 }

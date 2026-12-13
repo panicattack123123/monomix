@@ -1494,11 +1494,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mono-core"
+version = "0.1.0"
+source = "git+https://github.com/panicattack123123/mono-core.git#aa3eadcbf1403e45fdd2531ef9983dca918dc157"
+dependencies = [
+ "egui",
+ "serde_json",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "monomix"
 version = "0.3.0"
 dependencies = [
  "eframe",
  "egui",
+ "mono-core",
  "raw-window-handle",
  "serde",
  "serde_json",
