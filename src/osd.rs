@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -12,11 +12,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, KillTimer, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetTimer, ShowWindow, TranslateMessage, UpdateLayeredWindow,
-    GetMessageW, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SetWindowPos, ULW_ALPHA, WM_APP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::win_api::to_wide;
@@ -53,6 +53,7 @@ pub struct OsdHandle {
 struct OsdInner {
     osd_hwnd: AtomicIsize,
     badge_hwnd: AtomicIsize,
+    shutdown_requested: AtomicBool,
     pending_payload: Mutex<Option<OsdPayload>>,
     badge_visible: Mutex<bool>,
 }
@@ -71,6 +72,7 @@ impl OsdHandle {
         let inner = Arc::new(OsdInner {
             osd_hwnd: AtomicIsize::new(0),
             badge_hwnd: AtomicIsize::new(0),
+            shutdown_requested: AtomicBool::new(false),
             pending_payload: Mutex::new(None),
             badge_visible: Mutex::new(false),
         });
@@ -138,8 +140,32 @@ impl OsdHandle {
                 std::ptr::null(),
             );
 
-            inner_thread.osd_hwnd.store(osd_hwnd as isize, Ordering::Relaxed);
-            inner_thread.badge_hwnd.store(badge_hwnd as isize, Ordering::Relaxed);
+            inner_thread.osd_hwnd.store(osd_hwnd as isize, Ordering::SeqCst);
+            inner_thread.badge_hwnd.store(badge_hwnd as isize, Ordering::SeqCst);
+
+            if inner_thread.shutdown_requested.load(Ordering::SeqCst) {
+                return;
+            }
+
+            // Flush any OSD payload or mic-muted badge queued before windows finished creating
+            if !osd_hwnd.is_null()
+                && inner_thread
+                    .pending_payload
+                    .lock()
+                    .map(|p| p.is_some())
+                    .unwrap_or(false)
+            {
+                PostMessageW(osd_hwnd, WM_APP_SHOW_OSD, 0, 0);
+            }
+            if !badge_hwnd.is_null()
+                && inner_thread
+                    .badge_visible
+                    .lock()
+                    .map(|b| *b)
+                    .unwrap_or(false)
+            {
+                PostMessageW(badge_hwnd, WM_APP_SET_MIC_BADGE, 1, 0);
+            }
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -155,7 +181,7 @@ impl OsdHandle {
         if let Ok(mut p) = self.inner.pending_payload.lock() {
             *p = Some(payload);
         }
-        let hwnd = self.inner.osd_hwnd.load(Ordering::Relaxed);
+        let hwnd = self.inner.osd_hwnd.load(Ordering::SeqCst);
         if hwnd != 0 {
             unsafe {
                 PostMessageW(hwnd as HWND, WM_APP_SHOW_OSD, 0, 0);
@@ -177,7 +203,7 @@ impl OsdHandle {
         if !changed {
             return;
         }
-        let hwnd = self.inner.badge_hwnd.load(Ordering::Relaxed);
+        let hwnd = self.inner.badge_hwnd.load(Ordering::SeqCst);
         if hwnd != 0 {
             unsafe {
                 PostMessageW(
@@ -191,7 +217,8 @@ impl OsdHandle {
     }
 
     pub fn shutdown(&self) {
-        let hwnd = self.inner.osd_hwnd.load(Ordering::Relaxed);
+        self.inner.shutdown_requested.store(true, Ordering::SeqCst);
+        let hwnd = self.inner.osd_hwnd.load(Ordering::SeqCst);
         if hwnd != 0 {
             unsafe {
                 PostMessageW(hwnd as HWND, WM_APP_SHUTDOWN, 0, 0);
@@ -260,7 +287,11 @@ unsafe extern "system" fn osd_wnd_proc(
             return 0;
         }
         WM_APP_SET_MIC_BADGE => {
-            let show = wparam != 0;
+            let show = OSD_STATE
+                .get()
+                .and_then(|lock| lock.lock().ok())
+                .and_then(|st| st.inner.badge_visible.lock().ok().map(|b| *b))
+                .unwrap_or(wparam != 0);
             if show {
                 position_badge_top_right(hwnd);
                 render_mic_badge(hwnd);
@@ -300,7 +331,7 @@ unsafe fn position_osd_on_cursor_monitor(hwnd: HWND) {
             y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
 }
@@ -325,7 +356,7 @@ unsafe fn position_badge_top_right(hwnd: HWND) {
             y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
 }
@@ -547,7 +578,7 @@ unsafe fn render_and_update_osd(hwnd: HWND, payload: &OsdPayload, alpha_u8: u8) 
                 RECT {
                     left: 18,
                     top: 12,
-                    right: OSD_W - 76,
+                    right: OSD_W - 88,
                     bottom: 36,
                 },
                 font_title,

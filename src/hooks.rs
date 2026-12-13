@@ -19,9 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::audio::{AudioCmd, AudioShared, UiEvent};
 use crate::i18n::Lang;
 use crate::model::WheelModifier;
-use crate::win_api::{
-    get_foreground_hwnd, hide_hwnd, is_window_visible, show_hwnd_on_cursor_monitor, to_wide,
-};
+use crate::win_api::{get_foreground_hwnd, hide_hwnd, is_window_visible, to_wide, wake_hidden_hwnd};
 
 const HK_MIXER: i32 = 1;
 const HK_SWITCH_OUTPUT: i32 = 2;
@@ -189,12 +187,11 @@ unsafe extern "system" fn hook_wnd_proc(
                             hctx.shared.visible.store(false, Ordering::Relaxed);
                             hide_hwnd(main_hwnd);
                         } else {
+                            hctx.shared.push_event(UiEvent::ShowPopup);
                             hctx.shared.visible.store(true, Ordering::Relaxed);
-                            let pinned = hctx.shared.pinned.load(Ordering::Relaxed);
-                            show_hwnd_on_cursor_monitor(main_hwnd, pinned);
+                            wake_hidden_hwnd(main_hwnd);
+                            hctx.egui_ctx.request_repaint();
                         }
-                        hctx.shared.push_event(UiEvent::TogglePopup);
-                        hctx.egui_ctx.request_repaint();
                     }
                     HK_SWITCH_OUTPUT => {
                         let _ = hctx
@@ -212,7 +209,9 @@ unsafe extern "system" fn hook_wnd_proc(
             }
             WM_APP_RELOAD_HOTKEYS => {
                 register_hotkeys(hwnd, &hctx.shared);
-                hctx.egui_ctx.request_repaint();
+                if hctx.shared.visible.load(Ordering::Relaxed) {
+                    hctx.egui_ctx.request_repaint();
+                }
                 return 0;
             }
             WM_APP_SHUTDOWN => {

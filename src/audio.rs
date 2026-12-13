@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -14,7 +14,8 @@ use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 
 use crate::i18n::Lang;
@@ -23,12 +24,15 @@ use crate::model::{
 };
 use crate::osd::{OsdHandle, OsdPayload};
 use crate::win_api::{
-    build_tone_wav, get_foreground_pid_and_exe, get_process_exe_name, play_wav, to_wide,
+    build_tone_wav, get_foreground_pid_and_exe, get_process_exe_name, play_wav, stop_wav, to_wide,
 };
+
+static TONE_SWITCH: OnceLock<Vec<u8>> = OnceLock::new();
+static TONE_MUTE: OnceLock<Vec<u8>> = OnceLock::new();
+static TONE_UNMUTE: OnceLock<Vec<u8>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub enum UiEvent {
-    TogglePopup,
     ShowPopup,
 }
 
@@ -52,6 +56,7 @@ pub struct AudioShared {
     pub snapshot: Mutex<AudioSnapshot>,
     pub dirty: AtomicBool,
     pub stop: AtomicBool,
+    pub audio_shutdown_done: AtomicBool,
     pub visible: AtomicBool,
     pub pinned: AtomicBool,
     pub main_hwnd: AtomicIsize,
@@ -73,6 +78,7 @@ impl AudioShared {
             snapshot: Mutex::new(AudioSnapshot::default()),
             dirty: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            audio_shutdown_done: AtomicBool::new(false),
             visible: AtomicBool::new(start_visible),
             pinned: AtomicBool::new(false),
             main_hwnd: AtomicIsize::new(0),
@@ -95,13 +101,6 @@ impl AudioShared {
 
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Relaxed);
-    }
-
-    pub fn save_now(&self) {
-        if let Ok(s) = self.settings.lock() {
-            let _ = s.save();
-            self.dirty.store(false, Ordering::Relaxed);
-        }
     }
 
     pub fn save_if_dirty(&self) {
@@ -139,6 +138,7 @@ struct LiveSessionHandle {
 
 struct DuckState {
     last_voice_at: Option<Instant>,
+    last_tick: Option<Instant>,
     mult: f32,
     pre_duck_vols: HashMap<String, f32>,
 }
@@ -147,9 +147,31 @@ impl Default for DuckState {
     fn default() -> Self {
         Self {
             last_voice_at: None,
+            last_tick: None,
             mult: 1.0,
             pre_duck_vols: HashMap::new(),
         }
+    }
+}
+
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct AudioShutdownGuard(Arc<AudioShared>);
+
+impl Drop for AudioShutdownGuard {
+    fn drop(&mut self) {
+        stop_wav();
+        self.0.audio_shutdown_done.store(true, Ordering::Release);
     }
 }
 
@@ -161,9 +183,9 @@ pub fn spawn_audio_engine(
     let (tx, rx) = mpsc::channel::<AudioCmd>();
 
     std::thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let _shutdown_guard = AudioShutdownGuard(shared.clone());
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        let _com_guard = ComGuard(com_ok);
         run_audio_loop(shared, osd, egui_ctx, rx);
     });
 
@@ -176,19 +198,18 @@ fn run_audio_loop(
     egui_ctx: egui::Context,
     rx: Receiver<AudioCmd>,
 ) {
-    let tone_switch = build_tone_wav(660.0, 987.7);
-    let tone_mute = build_tone_wav(480.0, 340.0);
-    let tone_unmute = build_tone_wav(523.25, 783.99);
+    let tone_switch: &'static [u8] = TONE_SWITCH.get_or_init(|| build_tone_wav(660.0, 987.7));
+    let tone_mute: &'static [u8] = TONE_MUTE.get_or_init(|| build_tone_wav(480.0, 340.0));
+    let tone_unmute: &'static [u8] = TONE_UNMUTE.get_or_init(|| build_tone_wav(523.25, 783.99));
 
     let mut duck = DuckState::default();
-    let mut last_device_scan = Instant::now() - Duration::from_secs(10);
+    let mut last_device_scan: Option<Instant> = None;
     let mut cached_playback_devs: Vec<AudioDeviceInfo> = Vec::new();
     let mut cached_capture_devs: Vec<AudioDeviceInfo> = Vec::new();
     let mut last_save = Instant::now();
 
     loop {
         if shared.stop.load(Ordering::Relaxed) {
-            restore_all_ducked(&mut duck);
             break;
         }
 
@@ -204,13 +225,13 @@ fn run_audio_loop(
                 &shared,
                 &osd,
                 &mut duck,
-                &tone_switch,
-                &tone_mute,
-                &tone_unmute,
+                &mut last_device_scan,
+                tone_switch,
+                tone_mute,
+                tone_unmute,
             );
         }
         if quit_now {
-            restore_all_ducked(&mut duck);
             break;
         }
 
@@ -220,8 +241,10 @@ fn run_audio_loop(
             .map(|s| s.clone())
             .unwrap_or_default();
 
-        // Rescan device list every ~1.2s (or immediately when empty)
-        let force_dev_scan = last_device_scan.elapsed() >= Duration::from_millis(1200);
+        // Rescan device list every ~1.2s (or immediately on startup / switch)
+        let force_dev_scan = last_device_scan
+            .map(|t| t.elapsed() >= Duration::from_millis(1200))
+            .unwrap_or(true);
         let snap = unsafe {
             poll_wasapi_and_tick(
                 &settings,
@@ -250,11 +273,20 @@ fn run_audio_loop(
             shared.save_if_dirty();
         }
 
-        // Wait up to 45ms, waking instantly if a command arrives
-        match rx.recv_timeout(Duration::from_millis(45)) {
+        let wait_ms = if shared.visible.load(Ordering::Relaxed) {
+            45
+        } else if settings.ducking_enabled {
+            if duck.mult < 0.995 {
+                80
+            } else {
+                200
+            }
+        } else {
+            500
+        };
+        match rx.recv_timeout(Duration::from_millis(wait_ms)) {
             Ok(cmd) => {
                 if matches!(cmd, AudioCmd::Shutdown) {
-                    restore_all_ducked(&mut duck);
                     break;
                 }
                 handle_cmd(
@@ -262,18 +294,22 @@ fn run_audio_loop(
                     &shared,
                     &osd,
                     &mut duck,
-                    &tone_switch,
-                    &tone_mute,
-                    &tone_unmute,
+                    &mut last_device_scan,
+                    tone_switch,
+                    tone_mute,
+                    tone_unmute,
                 );
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                restore_all_ducked(&mut duck);
                 break;
             }
         }
     }
+
+    restore_all_ducked(&mut duck);
+    stop_wav();
+    shared.audio_shutdown_done.store(true, Ordering::Release);
 }
 
 fn restore_all_ducked(duck: &mut DuckState) {
@@ -393,7 +429,7 @@ unsafe fn poll_wasapi_and_tick(
     force_dev_scan: bool,
     cached_playback_devs: &mut Vec<AudioDeviceInfo>,
     cached_capture_devs: &mut Vec<AudioDeviceInfo>,
-    last_dev_scan: &mut Instant,
+    last_dev_scan: &mut Option<Instant>,
 ) -> AudioSnapshot {
     let mut snap = AudioSnapshot::default();
 
@@ -435,7 +471,7 @@ unsafe fn poll_wasapi_and_tick(
     if force_dev_scan || cached_playback_devs.is_empty() {
         *cached_playback_devs = enumerate_devices(eRender, &snap.master_id, settings.lang);
         *cached_capture_devs = enumerate_devices(eCapture, &snap.mic_id, settings.lang);
-        *last_dev_scan = Instant::now();
+        *last_dev_scan = Some(Instant::now());
     } else {
         for d in cached_playback_devs.iter_mut() {
             d.is_default = d.id == snap.master_id;
@@ -505,15 +541,22 @@ unsafe fn poll_wasapi_and_tick(
         1.0
     };
 
+    let now = Instant::now();
+    let dt = duck
+        .last_tick
+        .map(|t| now.saturating_duration_since(t).as_secs_f32().clamp(0.005, 0.5))
+        .unwrap_or(0.045);
+    duck.last_tick = Some(now);
+
     if !settings.ducking_enabled && !duck.pre_duck_vols.is_empty() {
         restore_all_ducked(duck);
     } else if settings.ducking_enabled {
         if target_mult < duck.mult {
-            // Fast smooth attack
-            duck.mult = (duck.mult - 0.14).max(target_mult);
+            // Fast smooth attack scaled by elapsed dt (~250ms full drop)
+            duck.mult = (duck.mult - 3.0 * dt).max(target_mult);
         } else if target_mult > duck.mult {
-            // Smooth gentle release
-            duck.mult = (duck.mult + 0.06).min(target_mult);
+            // Smooth gentle release scaled by elapsed dt (~580ms full recovery)
+            duck.mult = (duck.mult + 1.3 * dt).min(target_mult);
         }
 
         if duck.mult < 0.995 {
@@ -585,9 +628,10 @@ fn handle_cmd(
     shared: &Arc<AudioShared>,
     osd: &OsdHandle,
     duck: &mut DuckState,
-    tone_switch: &[u8],
-    tone_mute: &[u8],
-    tone_unmute: &[u8],
+    last_device_scan: &mut Option<Instant>,
+    tone_switch: &'static [u8],
+    tone_mute: &'static [u8],
+    tone_unmute: &'static [u8],
 ) {
     let settings = shared
         .settings
@@ -701,42 +745,74 @@ fn handle_cmd(
                 adjust_foreground_app(delta, shared, osd, duck, &settings);
             }
             AudioCmd::SetDefaultPlayback(id) => {
-                if set_default_audio_endpoint(&id).is_ok() && settings.osd_enabled {
-                    let name = shared
-                        .snapshot
-                        .lock()
-                        .ok()
-                        .and_then(|s| {
-                            s.playback_devices
-                                .iter()
-                                .find(|d| d.id == id)
-                                .map(|d| d.name.clone())
-                        })
-                        .unwrap_or_else(|| {
-                            settings
-                                .lang
-                                .pick("Устройство переключено", "Device switched")
-                                .to_string()
-                        });
-                    osd.show(OsdPayload::Notice {
-                        title: settings.lang.pick("Вывод звука", "Audio Output").to_string(),
-                        subtitle: name,
-                        accent_muted: false,
+                if set_default_audio_endpoint(&id).is_ok() {
+                    *last_device_scan = None;
+                    let name = if let Ok(mut s) = shared.snapshot.lock() {
+                        s.master_id = id.clone();
+                        let mut found = None;
+                        for d in s.playback_devices.iter_mut() {
+                            d.is_default = d.id == id;
+                            if d.is_default {
+                                found = Some(d.name.clone());
+                            }
+                        }
+                        if let Some(ref n) = found {
+                            s.master_name = n.clone();
+                        }
+                        found
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| {
+                        settings
+                            .lang
+                            .pick("Устройство переключено", "Device switched")
+                            .to_string()
                     });
+                    if settings.osd_enabled {
+                        osd.show(OsdPayload::Notice {
+                            title: settings.lang.pick("Вывод звука", "Audio Output").to_string(),
+                            subtitle: name,
+                            accent_muted: false,
+                        });
+                    }
                 }
             }
             AudioCmd::SetDefaultCapture(id) => {
-                let _ = set_default_audio_endpoint(&id);
+                if set_default_audio_endpoint(&id).is_ok() {
+                    *last_device_scan = None;
+                    if let Ok(mut s) = shared.snapshot.lock() {
+                        s.mic_id = id.clone();
+                        let mut found = None;
+                        for d in s.capture_devices.iter_mut() {
+                            d.is_default = d.id == id;
+                            if d.is_default {
+                                found = Some(d.name.clone());
+                            }
+                        }
+                        if let Some(n) = found {
+                            s.mic_name = n;
+                        }
+                    }
+                }
             }
             AudioCmd::CyclePlaybackDevice { from_hotkey } => {
-                let (devices, cur_id) = {
-                    let snap = shared.snapshot.lock().ok();
-                    let devs = snap
-                        .as_ref()
+                let cur_id = get_default_endpoint_id(eRender, eConsole).unwrap_or_else(|| {
+                    shared
+                        .snapshot
+                        .lock()
+                        .map(|s| s.master_id.clone())
+                        .unwrap_or_default()
+                });
+                let live_devs = enumerate_devices(eRender, &cur_id, settings.lang);
+                let devices = if !live_devs.is_empty() {
+                    live_devs
+                } else {
+                    shared
+                        .snapshot
+                        .lock()
                         .map(|s| s.playback_devices.clone())
-                        .unwrap_or_default();
-                    let cur = snap.as_ref().map(|s| s.master_id.clone()).unwrap_or_default();
-                    (devs, cur)
+                        .unwrap_or_default()
                 };
 
                 let candidates: Vec<AudioDeviceInfo> = if settings.favorite_outputs.len() >= 2 {
@@ -745,15 +821,27 @@ fn handle_cmd(
                         .filter(|d| settings.favorite_outputs.contains(&d.id))
                         .cloned()
                         .collect();
-                    if favs.len() >= 2 { favs } else { devices }
+                    if favs.len() >= 2 { favs } else { devices.clone() }
                 } else {
-                    devices
+                    devices.clone()
                 };
 
                 if candidates.len() >= 2 {
                     let cur_idx = candidates.iter().position(|d| d.id == cur_id).unwrap_or(0);
                     let next_dev = &candidates[(cur_idx + 1) % candidates.len()];
                     if set_default_audio_endpoint(&next_dev.id).is_ok() {
+                        *last_device_scan = None;
+                        if let Ok(mut s) = shared.snapshot.lock() {
+                            s.master_id = next_dev.id.clone();
+                            s.master_name = next_dev.name.clone();
+                            s.playback_devices = devices
+                                .into_iter()
+                                .map(|mut d| {
+                                    d.is_default = d.id == next_dev.id;
+                                    d
+                                })
+                                .collect();
+                        }
                         if settings.osd_enabled {
                             osd.show(OsdPayload::Notice {
                                 title: settings.lang.pick("Вывод звука", "Audio Output").to_string(),
@@ -783,20 +871,40 @@ unsafe fn adjust_foreground_app(
     let sessions = enumerate_render_sessions().unwrap_or_default();
 
     if let Some((fg_pid, fg_exe)) = fg {
-        // Prefer exact PID match, fallback to any session of the same executable (Chrome/Discord child processes)
-        let has_pid = sessions.iter().any(|s| s.pid == fg_pid);
-        let matched: Vec<&LiveSessionHandle> = if has_pid {
-            sessions.iter().filter(|s| s.pid == fg_pid).collect()
-        } else {
-            sessions.iter().filter(|s| s.key == fg_exe).collect()
-        };
+        // Match both the exact foreground PID (covers elevated/protected processes where OpenProcess
+        // failed) AND all sibling sessions of the same executable (Chrome/Discord/Electron audio children).
+        let matched: Vec<&LiveSessionHandle> = sessions
+            .iter()
+            .filter(|s| {
+                !s.is_system
+                    && (s.pid == fg_pid
+                        || fg_exe.as_deref().map(|e| s.key == e).unwrap_or(false))
+            })
+            .collect();
 
         if !matched.is_empty() {
-            let key = matched[0].key.clone();
+            let key = matched
+                .iter()
+                .find(|s| s.pid == fg_pid)
+                .unwrap_or(&matched[0])
+                .key
+                .clone();
             let base_vol = if let Some(&orig) = duck.pre_duck_vols.get(&key) {
                 orig
             } else {
-                matched[0].vol.GetMasterVolume().unwrap_or(1.0)
+                matched
+                    .iter()
+                    .find(|s| {
+                        s.meter
+                            .as_ref()
+                            .and_then(|m| m.GetPeakValue().ok())
+                            .unwrap_or(0.0)
+                            > 0.001
+                    })
+                    .unwrap_or(&matched[0])
+                    .vol
+                    .GetMasterVolume()
+                    .unwrap_or(1.0)
             };
             let new_vol = (base_vol + delta).clamp(0.0, 1.0);
             if duck.pre_duck_vols.contains_key(&key) {
@@ -808,13 +916,13 @@ unsafe fn adjust_foreground_app(
                 new_vol
             };
 
-            let mut final_muted = false;
+            let mut all_muted = delta <= 0.0;
             for s in &matched {
                 let _ = s.vol.SetMasterVolume(apply_vol, std::ptr::null());
                 if delta > 0.0 {
                     let _ = s.vol.SetMute(false, std::ptr::null());
                 } else {
-                    final_muted = s.vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    all_muted &= s.vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
                 }
             }
 
@@ -829,7 +937,7 @@ unsafe fn adjust_foreground_app(
                 osd.show(OsdPayload::Volume {
                     title: friendly_app_name_lang(&key, settings.lang),
                     percent: (new_vol * 100.0).round() as u8,
-                    muted: final_muted || new_vol <= 0.001,
+                    muted: all_muted || new_vol <= 0.001,
                 });
             }
             return;
@@ -860,6 +968,15 @@ unsafe fn adjust_foreground_app(
             }
         }
     }
+}
+
+unsafe fn get_default_endpoint_id(
+    flow: windows::Win32::Media::Audio::EDataFlow,
+    role: windows::Win32::Media::Audio::ERole,
+) -> Option<String> {
+    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let dev = en.GetDefaultAudioEndpoint(flow, role).ok()?;
+    device_id(&dev)
 }
 
 unsafe fn get_default_endpoint_vol(

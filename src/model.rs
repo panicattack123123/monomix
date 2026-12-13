@@ -75,6 +75,7 @@ impl HotkeyBinding {
         HotkeyBinding::None,
     ];
 
+    #[allow(dead_code)]
     pub fn label(&self) -> &'static str {
         self.label_lang(Lang::Ru)
     }
@@ -220,6 +221,10 @@ pub struct MixSettings {
     pub favorite_outputs: Vec<String>,
     #[serde(default)]
     pub lang: Lang,
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_tag: String,
 }
 
 impl Default for MixSettings {
@@ -246,6 +251,8 @@ impl Default for MixSettings {
             saved_volumes: BTreeMap::new(),
             favorite_outputs: Vec::new(),
             lang: Lang::default(),
+            check_updates: true,
+            skipped_update_tag: String::new(),
         }
     }
 }
@@ -264,12 +271,19 @@ impl MixSettings {
 
     pub fn load() -> Self {
         let path = Self::config_file();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(parsed) = serde_json::from_str::<MixSettings>(&raw) {
-                return parsed;
+        if path.exists() {
+            if let Ok(raw) = fs::read_to_string(&path) {
+                let clean = raw.trim_start_matches('\u{feff}');
+                if let Ok(parsed) = serde_json::from_str::<MixSettings>(clean) {
+                    return parsed;
+                }
             }
+            // Do not overwrite an existing unreadable/locked config file
+            return Self::default();
         }
-        Self::default()
+        let def = Self::default();
+        let _ = def.save();
+        def
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -279,9 +293,6 @@ impl MixSettings {
         let tmp = dir.join("config.json.tmp");
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        if target.exists() {
-            let _ = fs::remove_file(&target);
-        }
         fs::rename(&tmp, &target).map_err(|e| e.to_string())
     }
 }
