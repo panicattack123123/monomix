@@ -97,7 +97,11 @@ impl MonomixApp {
             .lock()
             .map(|s| s.lang)
             .unwrap_or_default();
-        let tray = AppTray::new(cc.egui_ctx.clone(), shared.clone(), cmd_tx.clone(), hwnd, init_lang).ok();
+        let tray = if crate::win_api::should_hide_tray() {
+            None
+        } else {
+            AppTray::new(cc.egui_ctx.clone(), shared.clone(), cmd_tx.clone(), hwnd, init_lang).ok()
+        };
         let updater = {
             let sh_en = shared.clone();
             let sh_stop = shared.clone();
@@ -264,6 +268,26 @@ impl MonomixApp {
             .unwrap_or(true)
         {
             self.last_tooltip_update = Some(Instant::now());
+            if crate::win_api::should_hide_tray() {
+                if self.tray.is_some() {
+                    self.tray = None;
+                }
+            } else if self.tray.is_none() {
+                let cur_lang = self
+                    .shared
+                    .settings
+                    .lock()
+                    .map(|s| s.lang)
+                    .unwrap_or_default();
+                self.tray = AppTray::new(
+                    ctx.clone(),
+                    self.shared.clone(),
+                    self.cmd_tx.clone(),
+                    self.hwnd,
+                    cur_lang,
+                )
+                .ok();
+            }
             if let Some(ref tray) = self.tray {
                 let lang = self
                     .shared

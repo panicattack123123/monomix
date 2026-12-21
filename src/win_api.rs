@@ -3,7 +3,7 @@ use std::path::Path;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -15,6 +15,22 @@ pub use mono_core::win::{
 
 const MUTEX_NAME: &str = "Local\\MonomixSingleInstanceMutex";
 const SHOW_EVENT_NAME: &str = "Local\\MonomixShowWindowEvent";
+
+pub fn should_hide_tray() -> bool {
+    if std::env::args().any(|a| a == "--no-tray") {
+        return true;
+    }
+    unsafe {
+        let name = to_wide("Local\\monohub_hide_child_trays");
+        let h = OpenMutexW(0x0010_0000, 0, name.as_ptr());
+        if !h.is_null() {
+            let _ = CloseHandle(h);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 pub struct SingleInstanceGuard(mono_core::win::SingleInstanceGuard);
 
