@@ -484,21 +484,30 @@ unsafe fn render_and_update_osd(hwnd: HWND, payload: &OsdPayload, alpha_u8: u8) 
     let buf = std::slice::from_raw_parts_mut(bits, (OSD_W * OSD_H * 4) as usize);
     let g_alpha = alpha_u8 as f32 / 255.0;
 
-    // 1. Draw rounded glass pill background (#09090B @ 93% + 1px #363640 border)
+    let tokens = mono_core::theme::ThemeConfig::load().tokens();
+
+    // 1. Draw Neutral Studio OSD panel (radius 8px, crisp 1px border, Dark/Light synced)
     let cx = (OSD_W as f32 - 1.0) * 0.5;
     let cy = (OSD_H as f32 - 1.0) * 0.5;
     let hw = OSD_W as f32 * 0.5 - 1.5;
     let hh = OSD_H as f32 * 0.5 - 1.5;
-    let radius = 12.0;
+    let radius = tokens.radius_window;
+
+    let bg_col = tokens.surface;
+    let border_col = tokens.border_strong;
+    let track_bg = tokens.elevated;
+    let txt_rgb = [tokens.text.r(), tokens.text.g(), tokens.text.b()];
+    let muted_rgb = [tokens.muted.r(), tokens.muted.g(), tokens.muted.b()];
+    let accent_rgb = [tokens.accent.r(), tokens.accent.g(), tokens.accent.b()];
 
     let (bar_frac, bar_fill_col) = match payload {
         OsdPayload::Volume { percent, muted, .. } => (
             (*percent as f32 / 100.0).clamp(0.0, 1.0),
-            if *muted { [113u8, 113, 122] } else { [250u8, 250, 250] },
+            if *muted { muted_rgb } else { accent_rgb },
         ),
         OsdPayload::Notice { accent_muted, .. } => (
             1.0,
-            if *accent_muted { [113u8, 113, 122] } else { [212u8, 212, 216] },
+            if *accent_muted { muted_rgb } else { accent_rgb },
         ),
     };
 
@@ -520,9 +529,9 @@ unsafe fn render_and_update_osd(hwnd: HWND, payload: &OsdPayload, alpha_u8: u8) 
             let edge_cov = (0.75 - d).clamp(0.0, 1.0);
             let is_border = d > -1.25;
             let (mut r, mut g, mut b, base_a) = if is_border {
-                (58.0_f32, 58.0_f32, 68.0_f32, 0.96_f32)
+                (border_col.r() as f32, border_col.g() as f32, border_col.b() as f32, 0.98_f32)
             } else {
-                (11.0_f32, 11.0_f32, 14.0_f32, 0.93_f32)
+                (bg_col.r() as f32, bg_col.g() as f32, bg_col.b() as f32, 0.96_f32)
             };
 
             if matches!(payload, OsdPayload::Volume { .. }) {
@@ -537,7 +546,7 @@ unsafe fn render_and_update_osd(hwnd: HWND, payload: &OsdPayload, alpha_u8: u8) 
                             bar_fill_col[2] as f32,
                         )
                     } else {
-                        (36.0, 36.0, 42.0)
+                        (track_bg.r() as f32, track_bg.g() as f32, track_bg.b() as f32)
                     };
                     r = r * (1.0 - cov) + tr * cov;
                     g = g * (1.0 - cov) + tg * cov;
@@ -582,7 +591,7 @@ unsafe fn render_and_update_osd(hwnd: HWND, payload: &OsdPayload, alpha_u8: u8) 
                     bottom: 36,
                 },
                 font_title,
-                [250, 250, 250],
+                txt_rgb,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 g_alpha,
             );
@@ -598,7 +607,7 @@ unsafe fn render_and_update_osd(hwnd: HWND, payload: &OsdPayload, alpha_u8: u8) 
                     bottom: 36,
                 },
                 font_mono,
-                if *muted { [161, 161, 170] } else { [250, 250, 250] },
+                if *muted { muted_rgb } else { txt_rgb },
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
                 g_alpha,
             );
@@ -620,7 +629,7 @@ unsafe fn render_and_update_osd(hwnd: HWND, payload: &OsdPayload, alpha_u8: u8) 
                     bottom: 34,
                 },
                 font_title,
-                if *accent_muted { [161, 161, 170] } else { [250, 250, 250] },
+                if *accent_muted { muted_rgb } else { txt_rgb },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 g_alpha,
             );
@@ -636,7 +645,7 @@ unsafe fn render_and_update_osd(hwnd: HWND, payload: &OsdPayload, alpha_u8: u8) 
                     bottom: 54,
                 },
                 font_sub,
-                [161, 161, 170],
+                muted_rgb,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 g_alpha,
             );
@@ -687,6 +696,7 @@ unsafe fn render_mic_badge(hwnd: HWND) {
     let old_bmp = SelectObject(dc, bmp as _);
     let buf = std::slice::from_raw_parts_mut(bits, (BADGE_W * BADGE_H * 4) as usize);
 
+    let tokens = mono_core::theme::ThemeConfig::load().tokens();
     let cx = (BADGE_W as f32 - 1.0) * 0.5;
     let cy = (BADGE_H as f32 - 1.0) * 0.5;
     let hw = BADGE_W as f32 * 0.5 - 1.0;
@@ -696,25 +706,35 @@ unsafe fn render_mic_badge(hwnd: HWND) {
         for x in 0..BADGE_W {
             let px = x as f32;
             let py = y as f32;
-            let d = sd_rounded_rect(px, py, cx, cy, hw, hh, 8.0);
+            let d = sd_rounded_rect(px, py, cx, cy, hw, hh, tokens.radius_card);
             if d > 0.75 {
                 continue;
             }
             let cov = (0.75 - d).clamp(0.0, 1.0);
             let is_border = d > -1.2;
             let (mut r, mut g, mut b, base_a) = if is_border {
-                (70.0_f32, 70.0_f32, 82.0_f32, 0.95_f32)
+                (
+                    tokens.border_strong.r() as f32,
+                    tokens.border_strong.g() as f32,
+                    tokens.border_strong.b() as f32,
+                    0.96_f32,
+                )
             } else {
-                (12.0_f32, 12.0_f32, 15.0_f32, 0.90_f32)
+                (
+                    tokens.surface.r() as f32,
+                    tokens.surface.g() as f32,
+                    tokens.surface.b() as f32,
+                    0.94_f32,
+                )
             };
 
-            // Crisp indicator dot on left
+            // Semantic danger dot on left
             let dot_d = ((px - 14.0).powi(2) + (py - cy).powi(2)).sqrt() - 3.5;
             if dot_d <= 0.6 {
                 let dc_cov = (0.6 - dot_d).clamp(0.0, 1.0);
-                r = r * (1.0 - dc_cov) + 250.0 * dc_cov;
-                g = g * (1.0 - dc_cov) + 250.0 * dc_cov;
-                b = b * (1.0 - dc_cov) + 250.0 * dc_cov;
+                r = r * (1.0 - dc_cov) + tokens.danger.r() as f32 * dc_cov;
+                g = g * (1.0 - dc_cov) + tokens.danger.g() as f32 * dc_cov;
+                b = b * (1.0 - dc_cov) + tokens.danger.b() as f32 * dc_cov;
             }
 
             let out_a = (base_a * cov).clamp(0.0, 1.0);
@@ -739,7 +759,7 @@ unsafe fn render_mic_badge(hwnd: HWND) {
             bottom: BADGE_H - 2,
         },
         font,
-        [250, 250, 250],
+        [tokens.text.r(), tokens.text.g(), tokens.text.b()],
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         1.0,
     );

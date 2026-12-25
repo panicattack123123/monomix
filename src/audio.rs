@@ -281,8 +281,10 @@ fn run_audio_loop(
             } else {
                 200
             }
-        } else {
+        } else if settings.mic_muted_badge || settings.volume_memory_enabled {
             500
+        } else {
+            1500
         };
         match rx.recv_timeout(Duration::from_millis(wait_ms)) {
             Ok(cmd) => {
@@ -317,18 +319,25 @@ fn restore_all_ducked(duck: &mut DuckState) {
         duck.mult = 1.0;
         return;
     }
-    unsafe {
+    let restored_ok = unsafe {
         if let Ok(sessions) = enumerate_render_sessions() {
             for s in &sessions {
                 if let Some(&orig) = duck.pre_duck_vols.get(&s.key) {
-                    let _ = s.vol.SetMasterVolume(orig.clamp(0.0, 1.0), std::ptr::null());
+                    if orig.is_finite() {
+                        let _ = s.vol.SetMasterVolume(orig.clamp(0.0, 1.0), std::ptr::null());
+                    }
                 }
             }
+            true
+        } else {
+            false
         }
+    };
+    if restored_ok {
+        duck.pre_duck_vols.clear();
+        duck.mult = 1.0;
+        duck.last_voice_at = None;
     }
-    duck.pre_duck_vols.clear();
-    duck.mult = 1.0;
-    duck.last_voice_at = None;
 }
 
 unsafe fn enumerate_devices(
@@ -719,8 +728,10 @@ fn handle_cmd(
                     }
                 }
                 if let Ok(mut st) = shared.settings.lock() {
-                    if st.saved_volumes.contains_key(&key) {
-                        st.saved_volumes.insert(key, clamped);
+                    if let std::collections::btree_map::Entry::Occupied(mut e) =
+                        st.saved_volumes.entry(key)
+                    {
+                        e.insert(clamped);
                         shared.mark_dirty();
                     }
                 }
@@ -745,6 +756,8 @@ fn handle_cmd(
                 adjust_foreground_app(delta, shared, osd, duck, &settings);
             }
             AudioCmd::SetDefaultPlayback(id) => {
+                // Restore ducked sessions on the previous endpoint before switching
+                restore_all_ducked(duck);
                 if set_default_audio_endpoint(&id).is_ok() {
                     *last_device_scan = None;
                     let name = if let Ok(mut s) = shared.snapshot.lock() {
@@ -829,6 +842,8 @@ fn handle_cmd(
                 if candidates.len() >= 2 {
                     let cur_idx = candidates.iter().position(|d| d.id == cur_id).unwrap_or(0);
                     let next_dev = &candidates[(cur_idx + 1) % candidates.len()];
+                    // Restore ducked sessions before switching default playback endpoint
+                    restore_all_ducked(duck);
                     if set_default_audio_endpoint(&next_dev.id).is_ok() {
                         *last_device_scan = None;
                         if let Ok(mut s) = shared.snapshot.lock() {

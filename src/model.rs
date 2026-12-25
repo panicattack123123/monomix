@@ -287,13 +287,9 @@ impl MixSettings {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let dir = Self::data_dir();
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let target = Self::config_file();
-        let tmp = dir.join("config.json.tmp");
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &target).map_err(|e| e.to_string())
+        crate::win_api::atomic_write(&target, json.as_bytes()).map_err(|e| e.to_string())
     }
 }
 

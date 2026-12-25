@@ -1,14 +1,11 @@
 use eframe::egui::{
-    self, Align, Color32, CursorIcon, FontFamily, FontId, Frame, Id, Key, Layout, Margin, Rect,
+    self, Align, Color32, CursorIcon, FontFamily, FontId, Frame, Key, Layout, Margin, Rect,
     RichText, Rounding, Sense, Stroke, Vec2, ViewportCommand,
 };
-use mono_core::theme::{
-    clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS, BG_CARD,
-    BG_HOVER, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
-use mono_core::updater::{open_url, UpdaterHandle};
+use mono_core::theme::{contrast_fg, font_mono_medium, handle_frameless_resize, ThemeSync};
+use mono_core::updater::UpdaterHandle;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,10 +17,10 @@ use crate::model::{AudioSnapshot, HotkeyBinding, MixSettings, WheelModifier};
 use crate::osd::{OsdHandle, OsdPayload};
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, is_window_visible,
-    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart, set_hwnd_topmost,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, stop_wav, wake_hidden_hwnd,
-    SingleInstanceGuard,
+    apply_dwm_style_for_theme, get_foreground_hwnd, hide_hwnd, is_autostart_enabled,
+    is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart,
+    set_hwnd_topmost, show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, stop_wav,
+    truncate_utf8, wake_hidden_hwnd, SingleInstanceGuard,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +33,7 @@ enum Tab {
 
 pub struct MonomixApp {
     shared: Arc<AudioShared>,
+    theme: ThemeSync,
     cmd_tx: Sender<AudioCmd>,
     osd: OsdHandle,
     _instance_guard: Arc<SingleInstanceGuard>,
@@ -55,6 +53,8 @@ pub struct MonomixApp {
     autostart_cached: bool,
     status_toast: Option<(String, Instant)>,
     last_tooltip_update: Option<Instant>,
+    _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
+    shutdown_requested: Arc<AtomicBool>,
     force_quit: bool,
 }
 
@@ -65,11 +65,7 @@ impl MonomixApp {
         instance_guard: SingleInstanceGuard,
         start_minimized: bool,
     ) -> Self {
-        configure_fonts_and_style(
-            &cc.egui_ctx,
-            include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-            include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-        );
+        let theme = ThemeSync::load_and_apply(&cc.egui_ctx);
 
         let hwnd = cc
             .window_handle()
@@ -85,7 +81,7 @@ impl MonomixApp {
             park_hwnd_offscreen(hwnd);
         } else {
             position_hwnd_on_cursor_monitor(hwnd);
-            apply_dwm_style(hwnd);
+            apply_dwm_style_for_theme(hwnd, theme.tokens.is_dark, theme.tokens.border_colorref());
         }
 
         let osd = OsdHandle::spawn();
@@ -150,8 +146,20 @@ impl MonomixApp {
             },
         );
 
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let _shutdown_listener = mono_core::win::GracefulShutdownListener::spawn({
+            let flag = shutdown_requested.clone();
+            let ctx_s = cc.egui_ctx.clone();
+            move || {
+                flag.store(true, Ordering::SeqCst);
+                wake_hidden_hwnd(hwnd);
+                ctx_s.request_repaint();
+            }
+        });
+
         Self {
             shared,
+            theme,
             cmd_tx,
             osd,
             _instance_guard: guard,
@@ -170,8 +178,15 @@ impl MonomixApp {
             autostart_cached,
             status_toast: None,
             last_tooltip_update: None,
+            _shutdown_listener,
+            shutdown_requested,
             force_quit: false,
         }
+    }
+
+    fn apply_dwm(&self) {
+        let t = self.theme.tokens;
+        apply_dwm_style_for_theme(self.hwnd, t.is_dark, t.border_colorref());
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -189,8 +204,9 @@ impl MonomixApp {
                 ctx.request_repaint();
             } else {
                 let pinned = self.shared.pinned.load(Ordering::Relaxed);
+                self.theme.sync_now(ctx, self.hwnd);
                 show_hwnd_on_cursor_monitor(self.hwnd, pinned);
-                apply_dwm_style(self.hwnd);
+                self.apply_dwm();
                 self.shown_at = Instant::now();
                 self.dwm_applied = true;
                 self.repaint_burst = 2;
@@ -232,8 +248,9 @@ impl MonomixApp {
                             self.was_visible = false;
                         } else if self.startup_stage >= 2 {
                             let pinned = self.shared.pinned.load(Ordering::Relaxed);
+                            self.theme.sync_now(ctx, self.hwnd);
                             show_hwnd_on_cursor_monitor(self.hwnd, pinned);
-                            apply_dwm_style(self.hwnd);
+                            self.apply_dwm();
                             self.shown_at = Instant::now();
                             self.dwm_applied = true;
                             self.repaint_burst = 2;
@@ -305,9 +322,9 @@ impl MonomixApp {
                         lang.pick("микро: ВКЛ", "mic: ON")
                     };
                     let tip = format!(
-                        "monomix · {}% · {} · {}",
+                        "mono.mix · {}% · {} · {}",
                         vol_pct,
-                        truncate_chars(&snap.master_name, 24),
+                        truncate_utf8(&snap.master_name, 24),
                         mic_state
                     );
                     tray.set_tooltip(&tip);
@@ -316,7 +333,8 @@ impl MonomixApp {
         }
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context, snap: &AudioSnapshot, settings: &MixSettings) {
+    fn render_top_bar(&mut self, ctx: &egui::Context, snap: &AudioSnapshot, settings: &MixSettings) {
+        let t = self.theme.tokens;
         let is_pinned = self.shared.pinned.load(Ordering::Relaxed);
         let screen_w = ctx.screen_rect().width();
         let upd = self.updater.snapshot();
@@ -330,9 +348,9 @@ impl MonomixApp {
         egui::TopBottomPanel::top("monomix_top")
             .frame(
                 Frame::none()
-                    .fill(BG_CANVAS)
+                    .fill(t.bg)
                     .inner_margin(Margin::symmetric(12.0, 9.0))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                    .stroke(Stroke::new(1.0_f32, t.border)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -346,27 +364,26 @@ impl MonomixApp {
                             ui.painter().rect_filled(
                                 dot_rect.shrink(1.0),
                                 Rounding::same(3.0),
-                                TEXT_PRIMARY,
+                                t.text,
                             );
                             ui.add_space(2.0);
                             ui.label(
-                                RichText::new("monomix")
-                                    .font(FontId::new(14.5, FontFamily::Monospace))
-                                    .color(TEXT_PRIMARY)
-                                    .strong(),
+                                RichText::new("mono.mix")
+                                    .font(font_mono_medium(14.5))
+                                    .color(t.text),
                             );
                             if settings.wheel_enabled && screen_w >= wheel_min_w {
                                 ui.add_space(2.0);
                                 Frame::none()
-                                    .fill(BG_SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .rounding(Rounding::same(5.0))
+                                    .fill(t.elevated)
+                                    .stroke(Stroke::new(1.0_f32, t.border))
+                                    .rounding(Rounding::same(t.radius_kbd))
                                     .inner_margin(Margin::symmetric(5.0, 2.0))
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(settings.wheel_modifier.short())
                                                 .font(FontId::new(10.0, FontFamily::Monospace))
-                                                .color(TEXT_MUTED),
+                                                .color(t.muted),
                                         );
                                     });
                             }
@@ -398,11 +415,11 @@ impl MonomixApp {
                             egui::Button::new(
                                 RichText::new("—")
                                     .font(FontId::new(12.5, FontFamily::Monospace))
-                                    .color(TEXT_SECONDARY),
+                                    .color(t.text),
                             )
-                            .fill(BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .rounding(Rounding::same(6.0))
+                            .fill(t.elevated)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .rounding(Rounding::same(t.radius_control))
                             .min_size(Vec2::new(26.0, 24.0)),
                         );
                         if close_btn
@@ -412,8 +429,8 @@ impl MonomixApp {
                             self.set_visible(ctx, false);
                         }
 
-                        let pin_fill = if is_pinned { TEXT_PRIMARY } else { BG_SURFACE };
-                        let pin_col = if is_pinned { BG_CANVAS } else { TEXT_SECONDARY };
+                        let pin_fill = if is_pinned { t.accent } else { t.elevated };
+                        let pin_col = if is_pinned { t.accent_fg } else { t.text };
                         let pin_btn = ui.add(
                             egui::Button::new(
                                 RichText::new(if is_pinned { "PIN" } else { "pin" })
@@ -421,8 +438,8 @@ impl MonomixApp {
                                     .color(pin_col),
                             )
                             .fill(pin_fill)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .rounding(Rounding::same(6.0))
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .rounding(Rounding::same(t.radius_control))
                             .min_size(Vec2::new(34.0, 24.0)),
                         );
                         if pin_btn
@@ -458,10 +475,11 @@ impl MonomixApp {
             });
     }
 
-    fn nav_pill(&mut self, ui: &mut egui::Ui, tab: Tab, label: &str) {
+    fn nav_pill(&mut self, ui: &mut egui::Ui, tab: Tab, label: &str) {
+        let t = self.theme.tokens;
         let active = self.tab == tab;
-        let fill = if active { TEXT_PRIMARY } else { BG_SURFACE };
-        let fg = if active { BG_CANVAS } else { TEXT_SECONDARY };
+        let fill = if active { t.accent } else { t.elevated };
+        let fg = if active { t.accent_fg } else { t.text };
         if ui
             .add(
                 egui::Button::new(
@@ -472,9 +490,9 @@ impl MonomixApp {
                 .fill(fill)
                 .stroke(Stroke::new(
                     1.0_f32,
-                    if active { TEXT_PRIMARY } else { BORDER_SUBTLE },
+                    if active { t.accent } else { t.border },
                 ))
-                .rounding(Rounding::same(7.0))
+                .rounding(Rounding::same(t.radius_control))
                 .min_size(Vec2::new(0.0, 26.0)),
             )
             .clicked()
@@ -483,7 +501,8 @@ impl MonomixApp {
         }
     }
 
-    fn render_mixer_tab(&mut self, ui: &mut egui::Ui, snap: &AudioSnapshot, settings: &MixSettings) {
+    fn render_mixer_tab(&mut self, ui: &mut egui::Ui, snap: &AudioSnapshot, settings: &MixSettings) {
+        let t = self.theme.tokens;
         let lang = settings.lang;
         // Master & Mic Cards side-by-side (exact 10px gap, zero overflow)
         let avail_w = ui.available_width();
@@ -501,9 +520,9 @@ impl MonomixApp {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = saved_sp;
                     Frame::none()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .rounding(Rounding::same(10.0))
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0_f32, t.border))
+                        .rounding(Rounding::same(t.radius_card))
                         .inner_margin(Margin::same(12.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -511,7 +530,7 @@ impl MonomixApp {
                                 ui.label(
                                     RichText::new(lang.pick("ВЫВОД", "OUTPUT"))
                                         .font(FontId::new(10.5, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                        .color(t.muted),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if snap.playback_devices.len() > 1 {
@@ -520,11 +539,11 @@ impl MonomixApp {
                                                 egui::Button::new(
                                                     RichText::new(lang.pick("Свитч", "Switch"))
                                                         .font(FontId::new(10.5, FontFamily::Monospace))
-                                                        .color(TEXT_SECONDARY),
+                                                        .color(t.text),
                                                 )
-                                                .fill(BG_SURFACE)
-                                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                .rounding(Rounding::same(5.0)),
+                                                .fill(t.elevated)
+                                                .stroke(Stroke::new(1.0_f32, t.border))
+                                                .rounding(Rounding::same(t.radius_kbd)),
                                             )
                                             .on_hover_text(lang.pick(
                                                 "Переключить устройство вывода",
@@ -549,9 +568,9 @@ impl MonomixApp {
                                         })
                                         .font(FontId::new(13.0, FontFamily::Monospace))
                                         .color(if snap.master_muted {
-                                            TEXT_MUTED
+                                            t.muted
                                         } else {
-                                            TEXT_PRIMARY
+                                            t.text
                                         })
                                         .strong(),
                                     );
@@ -561,7 +580,7 @@ impl MonomixApp {
                                 egui::Label::new(
                                     RichText::new(&snap.master_name)
                                         .font(FontId::new(12.5, FontFamily::Proportional))
-                                        .color(TEXT_PRIMARY),
+                                        .color(t.text),
                                 )
                                 .truncate(),
                             )
@@ -571,14 +590,14 @@ impl MonomixApp {
                             let mut m_vol = snap.master_volume;
                             ui.horizontal(|ui| {
                                 let mute_fill = if snap.master_muted {
-                                    TEXT_PRIMARY
+                                    t.danger
                                 } else {
-                                    BG_SURFACE
+                                    t.elevated
                                 };
                                 let mute_fg = if snap.master_muted {
-                                    BG_CANVAS
+                                    contrast_fg(t.danger)
                                 } else {
-                                    TEXT_SECONDARY
+                                    t.text
                                 };
                                 if ui
                                     .add(
@@ -588,8 +607,8 @@ impl MonomixApp {
                                                 .color(mute_fg),
                                         )
                                         .fill(mute_fill)
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .rounding(Rounding::same(5.0))
+                                        .stroke(Stroke::new(1.0_f32, t.border))
+                                        .rounding(Rounding::same(t.radius_kbd))
                                         .min_size(Vec2::new(26.0, 22.0)),
                                     )
                                     .clicked()
@@ -618,16 +637,16 @@ impl MonomixApp {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = saved_sp;
                     Frame::none()
-                        .fill(BG_CARD)
+                        .fill(t.surface)
                         .stroke(Stroke::new(
                             1.0_f32,
                             if snap.has_mic && snap.mic_muted {
-                                BORDER_STRONG
+                                t.border_strong
                             } else {
-                                BORDER_SUBTLE
+                                t.border
                             },
                         ))
-                        .rounding(Rounding::same(10.0))
+                        .rounding(Rounding::same(t.radius_card))
                         .inner_margin(Margin::same(12.0))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -635,7 +654,7 @@ impl MonomixApp {
                                 ui.label(
                                     RichText::new(lang.pick("МИКРОФОН", "MICROPHONE"))
                                         .font(FontId::new(10.5, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                        .color(t.muted),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if snap.has_mic {
@@ -648,9 +667,9 @@ impl MonomixApp {
                                             })
                                             .font(FontId::new(13.0, FontFamily::Monospace))
                                             .color(if snap.mic_muted {
-                                                TEXT_MUTED
+                                                t.muted
                                             } else {
-                                                TEXT_PRIMARY
+                                                t.text
                                             })
                                             .strong(),
                                         );
@@ -665,14 +684,14 @@ impl MonomixApp {
                                         "Микрофон не подключён",
                                         "No microphone connected",
                                     ))
-                                    .color(TEXT_MUTED),
+                                    .color(t.muted),
                                 );
                             } else {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&snap.mic_name)
                                             .font(FontId::new(12.5, FontFamily::Proportional))
-                                            .color(TEXT_PRIMARY),
+                                            .color(t.text),
                                     )
                                     .truncate(),
                                 )
@@ -682,14 +701,14 @@ impl MonomixApp {
                                 let mut mic_vol = snap.mic_volume;
                                 ui.horizontal(|ui| {
                                     let mute_fill = if snap.mic_muted {
-                                        TEXT_PRIMARY
+                                        t.text
                                     } else {
-                                        BG_SURFACE
+                                        t.elevated
                                     };
                                     let mute_fg = if snap.mic_muted {
-                                        BG_CANVAS
+                                        contrast_fg(t.danger)
                                     } else {
-                                        TEXT_SECONDARY
+                                        t.text
                                     };
                                     if ui
                                         .add(
@@ -699,8 +718,8 @@ impl MonomixApp {
                                                     .color(mute_fg),
                                             )
                                             .fill(mute_fill)
-                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                            .rounding(Rounding::same(5.0))
+                                            .stroke(Stroke::new(1.0_f32, t.border))
+                                            .rounding(Rounding::same(t.radius_kbd))
                                             .min_size(Vec2::new(34.0, 22.0)),
                                         )
                                         .clicked()
@@ -733,7 +752,7 @@ impl MonomixApp {
             ui.label(
                 RichText::new(lang.pick("ПРИЛОЖЕНИЯ", "APPLICATIONS"))
                     .font(FontId::new(11.0, FontFamily::Monospace))
-                    .color(TEXT_MUTED),
+                    .color(t.muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add(
@@ -746,7 +765,7 @@ impl MonomixApp {
                             lang.pick("поверх любого окна", "over any window")
                         ))
                         .font(FontId::new(11.0, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
+                        .color(t.muted),
                     )
                     .truncate(),
                 );
@@ -757,9 +776,9 @@ impl MonomixApp {
 
         // App Sessions List
         Frame::none()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .rounding(Rounding::same(10.0))
+            .fill(t.surface)
+            .stroke(Stroke::new(1.0_f32, t.border))
+            .rounding(Rounding::same(t.radius_card))
             .inner_margin(Margin::same(10.0))
             .show(ui, |ui| {
                 ui.set_min_height((ui.available_height() - 12.0).max(80.0));
@@ -772,7 +791,7 @@ impl MonomixApp {
                                 "Пока ни одно приложение не воспроизводит звук",
                                 "No applications are playing audio right now",
                             ))
-                            .color(TEXT_MUTED),
+                            .color(t.muted),
                         );
                     });
                 } else {
@@ -786,9 +805,9 @@ impl MonomixApp {
                                 let mut vol = app.volume;
 
                                 Frame::none()
-                                    .fill(BG_SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .rounding(Rounding::same(8.0))
+                                    .fill(t.elevated)
+                                    .stroke(Stroke::new(1.0_f32, t.border))
+                                    .rounding(Rounding::same(t.radius_card))
                                     .inner_margin(Margin::symmetric(12.0, 8.0))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
@@ -814,9 +833,9 @@ impl MonomixApp {
                                                                             FontFamily::Proportional,
                                                                         ))
                                                                         .color(if app.muted {
-                                                                            TEXT_MUTED
+                                                                            t.muted
                                                                         } else {
-                                                                            TEXT_PRIMARY
+                                                                            t.text
                                                                         }),
                                                                 )
                                                                 .truncate(),
@@ -834,8 +853,8 @@ impl MonomixApp {
                                             );
 
                                             // Mute button
-                                            let m_fill = if app.muted { TEXT_PRIMARY } else { BG_CARD };
-                                            let m_fg = if app.muted { BG_CANVAS } else { TEXT_SECONDARY };
+                                            let m_fill = if app.muted { t.danger } else { t.surface };
+                                            let m_fg = if app.muted { contrast_fg(t.danger) } else { t.text };
                                             if ui
                                                 .add(
                                                     egui::Button::new(
@@ -844,8 +863,8 @@ impl MonomixApp {
                                                             .color(m_fg),
                                                     )
                                                     .fill(m_fill)
-                                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                    .rounding(Rounding::same(5.0))
+                                                    .stroke(Stroke::new(1.0_f32, t.border))
+                                                    .rounding(Rounding::same(t.radius_kbd))
                                                     .min_size(Vec2::new(24.0, 22.0)),
                                                 )
                                                 .clicked()
@@ -875,14 +894,14 @@ impl MonomixApp {
                                                 |ui| {
                                                     // Volume memory lock toggle
                                                     let lock_fill = if is_locked {
-                                                        TEXT_PRIMARY
+                                                        t.text
                                                     } else {
-                                                        BG_CARD
+                                                        t.surface
                                                     };
                                                     let lock_fg = if is_locked {
-                                                        BG_CANVAS
+                                                        t.accent_fg
                                                     } else {
-                                                        TEXT_MUTED
+                                                        t.muted
                                                     };
                                                     if ui
                                                         .add(
@@ -899,8 +918,8 @@ impl MonomixApp {
                                                                 .color(lock_fg),
                                                             )
                                                             .fill(lock_fill)
-                                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                            .rounding(Rounding::same(5.0))
+                                                            .stroke(Stroke::new(1.0_f32, t.border))
+                                                            .rounding(Rounding::same(t.radius_kbd))
                                                             .min_size(Vec2::new(36.0, 22.0)),
                                                         )
                                                         .on_hover_text(lang.pick(
@@ -928,7 +947,7 @@ impl MonomixApp {
                                                                 12.0,
                                                                 FontFamily::Monospace,
                                                             ))
-                                                            .color(TEXT_SECONDARY),
+                                                            .color(t.text),
                                                     );
                                                 },
                                             );
@@ -947,6 +966,7 @@ impl MonomixApp {
         snap: &AudioSnapshot,
         settings: &MixSettings,
     ) {
+        let t = self.theme.tokens;
         let lang = settings.lang;
         let total_w = ui.available_width();
         let gap = 10.0_f32;
@@ -964,9 +984,9 @@ impl MonomixApp {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = saved_sp;
                     Frame::none()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .rounding(Rounding::same(10.0))
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0_f32, t.border))
+                        .rounding(Rounding::same(t.radius_card))
                         .inner_margin(Margin::same(12.0))
                         .show(ui, |ui| {
                             ui.set_min_height((avail_h - 24.0).max(100.0));
@@ -975,7 +995,7 @@ impl MonomixApp {
                                 ui.label(
                                     RichText::new(lang.pick("УСТРОЙСТВА ВЫВОДА", "OUTPUT DEVICES"))
                                         .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                        .color(t.muted),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.add(
@@ -985,7 +1005,7 @@ impl MonomixApp {
                                                 "★ — quick switch",
                                             ))
                                             .font(FontId::new(10.5, FontFamily::Proportional))
-                                            .color(TEXT_MUTED),
+                                            .color(t.muted),
                                         )
                                         .truncate(),
                                     );
@@ -999,14 +1019,18 @@ impl MonomixApp {
                                     for dev in &snap.playback_devices {
                                         let is_fav = settings.favorite_outputs.contains(&dev.id);
                                         let stroke = if dev.is_default {
-                                            TEXT_PRIMARY
+                                            t.text
                                         } else {
-                                            BORDER_SUBTLE
+                                            t.border
                                         };
                                         Frame::none()
-                                            .fill(if dev.is_default { BG_HOVER } else { BG_SURFACE })
+                                            .fill(if dev.is_default {
+                                                t.elevated
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
                                             .stroke(Stroke::new(1.0_f32, stroke))
-                                            .rounding(Rounding::same(8.0))
+                                            .rounding(Rounding::same(t.radius_card))
                                             .inner_margin(Margin::symmetric(10.0, 7.0))
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
@@ -1020,9 +1044,9 @@ impl MonomixApp {
                                                                     "☆"
                                                                 })
                                                                 .color(if is_fav {
-                                                                    TEXT_PRIMARY
+                                                                    t.text
                                                                 } else {
-                                                                    TEXT_MUTED
+                                                                    t.muted
                                                                 }),
                                                             )
                                                             .fill(Color32::TRANSPARENT)
@@ -1068,9 +1092,9 @@ impl MonomixApp {
                                                                                 FontFamily::Proportional,
                                                                             ))
                                                                             .color(if dev.is_default {
-                                                                                TEXT_PRIMARY
+                                                                                t.text
                                                                             } else {
-                                                                                TEXT_SECONDARY
+                                                                                t.muted
                                                                             }),
                                                                     )
                                                                     .truncate()
@@ -1125,9 +1149,9 @@ impl MonomixApp {
                 |ui| {
                     ui.spacing_mut().item_spacing.x = saved_sp;
                     Frame::none()
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .rounding(Rounding::same(10.0))
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0_f32, t.border))
+                        .rounding(Rounding::same(t.radius_card))
                         .inner_margin(Margin::same(12.0))
                         .show(ui, |ui| {
                             ui.set_min_height((avail_h - 24.0).max(100.0));
@@ -1135,7 +1159,7 @@ impl MonomixApp {
                             ui.label(
                                 RichText::new(lang.pick("МИКРОФОНЫ / ВВОД", "MICROPHONES / INPUT"))
                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
+                                    .color(t.muted),
                             );
                             ui.add_space(8.0);
 
@@ -1144,14 +1168,18 @@ impl MonomixApp {
                                 .show(ui, |ui| {
                                     for dev in &snap.capture_devices {
                                         let stroke = if dev.is_default {
-                                            TEXT_PRIMARY
+                                            t.text
                                         } else {
-                                            BORDER_SUBTLE
+                                            t.border
                                         };
                                         Frame::none()
-                                            .fill(if dev.is_default { BG_HOVER } else { BG_SURFACE })
+                                            .fill(if dev.is_default {
+                                                t.elevated
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
                                             .stroke(Stroke::new(1.0_f32, stroke))
-                                            .rounding(Rounding::same(8.0))
+                                            .rounding(Rounding::same(t.radius_card))
                                             .inner_margin(Margin::symmetric(10.0, 7.0))
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
@@ -1172,9 +1200,9 @@ impl MonomixApp {
                                                                                 FontFamily::Proportional,
                                                                             ))
                                                                             .color(if dev.is_default {
-                                                                                TEXT_PRIMARY
+                                                                                t.text
                                                                             } else {
-                                                                                TEXT_SECONDARY
+                                                                                t.muted
                                                                             }),
                                                                     )
                                                                     .truncate()
@@ -1229,6 +1257,7 @@ impl MonomixApp {
         snap: &AudioSnapshot,
         settings_in: &MixSettings,
     ) {
+        let t = self.theme.tokens;
         let lang = settings_in.lang;
         let mut ducking_enabled = settings_in.ducking_enabled;
         let mut ducking_level_pct = settings_in.ducking_level_pct;
@@ -1243,16 +1272,16 @@ impl MonomixApp {
             .show(ui, |ui| {
                 // Enable + Live Voice Activity Card
                 Frame::none()
-                    .fill(BG_CARD)
+                    .fill(t.surface)
                     .stroke(Stroke::new(
                         1.0_f32,
                         if snap.ducking_active {
-                            TEXT_PRIMARY
+                            t.text
                         } else {
-                            BORDER_SUBTLE
+                            t.border
                         },
                     ))
-                    .rounding(Rounding::same(10.0))
+                    .rounding(Rounding::same(t.radius_card))
                     .inner_margin(Margin::same(14.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1268,7 +1297,7 @@ impl MonomixApp {
                                             "AUTO-DUCKING (LOWER ON VOICE)",
                                         ))
                                         .font(FontId::new(11.0, FontFamily::Monospace))
-                                        .color(TEXT_MUTED),
+                                        .color(t.muted),
                                     );
                                     ui.add_space(2.0);
                                     ui.add(
@@ -1278,7 +1307,7 @@ impl MonomixApp {
                                                 "Smoothly lowers music, browsers, and games when someone speaks in Discord/Telegram.",
                                             ))
                                             .font(FontId::new(12.5, FontFamily::Proportional))
-                                            .color(TEXT_SECONDARY),
+                                            .color(t.text),
                                         )
                                         .wrap(),
                                     );
@@ -1297,18 +1326,18 @@ impl MonomixApp {
                                             RichText::new(lbl)
                                                 .font(FontId::new(12.5, FontFamily::Monospace))
                                                 .color(if ducking_enabled {
-                                                    BG_CANVAS
+                                                    t.accent_fg
                                                 } else {
-                                                    TEXT_PRIMARY
+                                                    t.text
                                                 }),
                                         )
                                         .fill(if ducking_enabled {
-                                            TEXT_PRIMARY
+                                            t.text
                                         } else {
-                                            BG_SURFACE
+                                            t.elevated
                                         })
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .rounding(Rounding::same(7.0))
+                                        .stroke(Stroke::new(1.0_f32, t.border))
+                                        .rounding(Rounding::same(t.radius_control))
                                         .min_size(Vec2::new(68.0, 30.0)),
                                     )
                                     .clicked()
@@ -1331,9 +1360,9 @@ impl MonomixApp {
                                 })
                                 .font(FontId::new(11.5, FontFamily::Monospace))
                                 .color(if snap.ducking_active {
-                                    TEXT_PRIMARY
+                                    t.text
                                 } else {
-                                    TEXT_MUTED
+                                    t.muted
                                 }),
                             );
                             let (bar_rect, _) = ui.allocate_exact_size(
@@ -1341,7 +1370,7 @@ impl MonomixApp {
                                 Sense::hover(),
                             );
                             ui.painter()
-                                .rect_filled(bar_rect, Rounding::same(4.0), BAR_EMPTY);
+                                .rect_filled(bar_rect, Rounding::same(4.0), t.elevated);
                             let frac = (snap.voice_peak * 4.0).clamp(0.0, 1.0);
                             if frac > 0.01 {
                                 let f_rect = Rect::from_min_size(
@@ -1351,7 +1380,7 @@ impl MonomixApp {
                                 ui.painter().rect_filled(
                                     f_rect,
                                     Rounding::same(4.0),
-                                    TEXT_PRIMARY,
+                                    t.text,
                                 );
                             }
                             let thresh_x = bar_rect.left()
@@ -1361,7 +1390,7 @@ impl MonomixApp {
                                     egui::pos2(thresh_x, bar_rect.top() - 2.0),
                                     egui::pos2(thresh_x, bar_rect.bottom() + 2.0),
                                 ],
-                                Stroke::new(1.5_f32, TEXT_SECONDARY),
+                                Stroke::new(1.5_f32, t.text),
                             );
                         });
                     });
@@ -1370,16 +1399,16 @@ impl MonomixApp {
 
                 // Ducking tuning sliders
                 Frame::none()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(10.0))
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .rounding(Rounding::same(t.radius_card))
                     .inner_margin(Margin::same(14.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(lang.pick("ПАРАМЕТРЫ", "PARAMETERS"))
                                 .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                                .color(t.muted),
                         );
                         ui.add_space(8.0);
 
@@ -1390,7 +1419,7 @@ impl MonomixApp {
                                     "Громкость фона при дакинге:",
                                     "Background volume when ducked:",
                                 ))
-                                .color(TEXT_SECONDARY),
+                                .color(t.text),
                             );
                             if ui
                                 .add(
@@ -1412,7 +1441,7 @@ impl MonomixApp {
                                     "Задержка возврата (Hold):",
                                     "Release delay (Hold):",
                                 ))
-                                .color(TEXT_SECONDARY),
+                                .color(t.text),
                             );
                             if ui
                                 .add(
@@ -1434,7 +1463,7 @@ impl MonomixApp {
                                     "Порог срабатывания:",
                                     "Trigger threshold:",
                                 ))
-                                .color(TEXT_SECONDARY),
+                                .color(t.text),
                             );
                             if ui
                                 .add(
@@ -1454,9 +1483,9 @@ impl MonomixApp {
 
                 // Voice apps list
                 Frame::none()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(10.0))
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .rounding(Rounding::same(t.radius_card))
                     .inner_margin(Margin::same(14.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1466,28 +1495,28 @@ impl MonomixApp {
                                 "VOICE APPS (DUCKING TRIGGERS)",
                             ))
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(t.muted),
                         );
                         ui.add_space(6.0);
 
                         ui.horizontal_wrapped(|ui| {
                             for app in &settings_in.voice_apps {
                                 Frame::none()
-                                    .fill(BG_SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .rounding(Rounding::same(5.0))
+                                    .fill(t.elevated)
+                                    .stroke(Stroke::new(1.0_f32, t.border))
+                                    .rounding(Rounding::same(t.radius_kbd))
                                     .inner_margin(Margin::symmetric(8.0, 4.0))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(
                                                 RichText::new(app)
                                                     .font(FontId::new(11.0, FontFamily::Monospace))
-                                                    .color(TEXT_PRIMARY),
+                                                    .color(t.text),
                                             );
                                             if ui
                                                 .add(
                                                     egui::Button::new(
-                                                        RichText::new("×").color(TEXT_MUTED),
+                                                        RichText::new("×").color(t.muted),
                                                     )
                                                     .fill(Color32::TRANSPARENT)
                                                     .stroke(Stroke::NONE),
@@ -1507,17 +1536,17 @@ impl MonomixApp {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.new_voice_app)
                                     .desired_width(220.0)
-                                    .hint_text(RichText::new("app.exe").color(TEXT_MUTED)),
+                                    .hint_text(RichText::new("app.exe").color(t.muted)),
                             );
                             if ui
                                 .add(
                                     egui::Button::new(
                                         RichText::new(lang.pick("Добавить", "Add"))
-                                            .color(TEXT_PRIMARY),
+                                            .color(t.text),
                                     )
-                                    .fill(BG_SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .rounding(Rounding::same(6.0)),
+                                    .fill(t.elevated)
+                                    .stroke(Stroke::new(1.0_f32, t.border))
+                                    .rounding(Rounding::same(t.radius_control)),
                                 )
                                 .clicked()
                             {
@@ -1549,7 +1578,8 @@ impl MonomixApp {
         }
     }
 
-    fn render_settings_tab(&mut self, ui: &mut egui::Ui, settings_in: &MixSettings) {
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui, settings_in: &MixSettings) {
+        let t = self.theme.tokens;
         let lang = settings_in.lang;
         let mut s_lang = settings_in.lang;
         let mut s_wheel_enabled = settings_in.wheel_enabled;
@@ -1582,16 +1612,16 @@ impl MonomixApp {
             .show(ui, |ui| {
                 // Interface language card
                 Frame::none()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(10.0))
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .rounding(Rounding::same(t.radius_card))
                     .inner_margin(Margin::same(14.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(lang.pick("ЯЗЫК ИНТЕРФЕЙСА", "INTERFACE LANGUAGE"))
                                 .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                                .color(t.muted),
                         );
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -1602,11 +1632,11 @@ impl MonomixApp {
                                         egui::Button::new(
                                             RichText::new(l.display_name())
                                                 .font(FontId::new(12.0, FontFamily::Proportional))
-                                                .color(if active { BG_CANVAS } else { TEXT_PRIMARY }),
+                                                .color(if active { t.accent_fg } else { t.text }),
                                         )
-                                        .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .rounding(Rounding::same(6.0)),
+                                        .fill(if active { t.accent } else { t.elevated })
+                                        .stroke(Stroke::new(1.0_f32, t.border))
+                                        .rounding(Rounding::same(t.radius_control)),
                                     )
                                     .clicked()
                                 {
@@ -1623,9 +1653,9 @@ impl MonomixApp {
 
                 // Wheel control card
                 Frame::none()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(10.0))
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .rounding(Rounding::same(t.radius_card))
                     .inner_margin(Margin::same(14.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1635,7 +1665,7 @@ impl MonomixApp {
                                 "SCROLL WHEEL OVER ACTIVE WINDOW",
                             ))
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(t.muted),
                         );
                         ui.add_space(6.0);
 
@@ -1668,7 +1698,7 @@ impl MonomixApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(lang.pick("Модификатор:", "Modifier:"))
-                                    .color(TEXT_SECONDARY),
+                                    .color(t.text),
                             );
                             for m in WheelModifier::ALL {
                                 let active = s_wheel_mod == m;
@@ -1677,11 +1707,11 @@ impl MonomixApp {
                                         egui::Button::new(
                                             RichText::new(m.label(lang))
                                                 .font(FontId::new(11.5, FontFamily::Monospace))
-                                                .color(if active { BG_CANVAS } else { TEXT_PRIMARY }),
+                                                .color(if active { t.accent_fg } else { t.text }),
                                         )
-                                        .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .rounding(Rounding::same(6.0)),
+                                        .fill(if active { t.accent } else { t.elevated })
+                                        .stroke(Stroke::new(1.0_f32, t.border))
+                                        .rounding(Rounding::same(t.radius_control)),
                                     )
                                     .clicked()
                                 {
@@ -1695,7 +1725,7 @@ impl MonomixApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(lang.pick("Шаг за прокрут:", "Step per tick:"))
-                                    .color(TEXT_SECONDARY),
+                                    .color(t.text),
                             );
                             for step in [2u8, 5, 10] {
                                 let active = s_wheel_step == step;
@@ -1704,11 +1734,11 @@ impl MonomixApp {
                                         egui::Button::new(
                                             RichText::new(format!("{}%", step))
                                                 .font(FontId::new(11.5, FontFamily::Monospace))
-                                                .color(if active { BG_CANVAS } else { TEXT_PRIMARY }),
+                                                .color(if active { t.accent_fg } else { t.text }),
                                         )
-                                        .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .rounding(Rounding::same(6.0)),
+                                        .fill(if active { t.accent } else { t.elevated })
+                                        .stroke(Stroke::new(1.0_f32, t.border))
+                                        .rounding(Rounding::same(t.radius_control)),
                                     )
                                     .clicked()
                                 {
@@ -1723,16 +1753,16 @@ impl MonomixApp {
 
                 // Global hotkeys card
                 Frame::none()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(10.0))
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .rounding(Rounding::same(t.radius_card))
                     .inner_margin(Margin::same(14.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(lang.pick("ГЛОБАЛЬНЫЕ ХОТКЕИ", "GLOBAL HOTKEYS"))
                                 .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
+                                .color(t.muted),
                         );
                         ui.add_space(8.0);
 
@@ -1772,7 +1802,7 @@ impl MonomixApp {
                                 ui.label(
                                     RichText::new(err)
                                         .font(FontId::new(11.5, FontFamily::Proportional))
-                                        .color(TEXT_PRIMARY),
+                                        .color(t.text),
                                 );
                             }
                         }
@@ -1782,9 +1812,9 @@ impl MonomixApp {
 
                 // OSD, feedback, memory, autostart & updates
                 Frame::none()
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(10.0))
+                    .fill(t.surface)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .rounding(Rounding::same(t.radius_card))
                     .inner_margin(Margin::same(14.0))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1794,7 +1824,7 @@ impl MonomixApp {
                                 "INTERFACE & SYSTEM",
                             ))
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT_MUTED),
+                            .color(t.muted),
                         );
                         ui.add_space(8.0);
 
@@ -1893,159 +1923,9 @@ impl MonomixApp {
                             changed = true;
                         }
 
-                        // Inline Option B update status & manual check box
-                        let upd = self.updater.snapshot();
+                        // Flat in-app updater row (no nested card)
                         ui.add_space(6.0);
-                        Frame::none()
-                            .fill(BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .rounding(Rounding::same(8.0))
-                            .inner_margin(Margin::symmetric(10.0, 8.0))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    let status_txt = if upd.checking {
-                                        lang.pick(
-                                            "Проверка GitHub Releases…",
-                                            "Checking GitHub Releases…",
-                                        )
-                                        .to_string()
-                                    } else if let Some(ref info) = upd.info {
-                                        if info.is_newer {
-                                            format!(
-                                                "{} {} ({} v{})",
-                                                lang.pick("Доступен релиз", "Release available"),
-                                                info.latest_tag,
-                                                lang.pick("текущая", "current"),
-                                                env!("CARGO_PKG_VERSION")
-                                            )
-                                        } else {
-                                            format!(
-                                                "monomix v{} · {}",
-                                                env!("CARGO_PKG_VERSION"),
-                                                lang.pick("актуальная версия", "up to date")
-                                            )
-                                        }
-                                    } else if upd.last_error.is_some() {
-                                        format!(
-                                            "monomix v{} · {}",
-                                            env!("CARGO_PKG_VERSION"),
-                                            lang.pick(
-                                                "не удалось проверить",
-                                                "could not reach GitHub"
-                                            )
-                                        )
-                                    } else {
-                                        format!("monomix v{}", env!("CARGO_PKG_VERSION"))
-                                    };
-
-                                    let has_newer =
-                                        upd.info.as_ref().map(|i| i.is_newer).unwrap_or(false);
-                                    let btn_reserve = if has_newer { 255.0 } else { 95.0 };
-                                    let label_w = (ui.available_width() - btn_reserve).max(120.0);
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(label_w, 24.0),
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&status_txt)
-                                                        .font(FontId::new(11.5, FontFamily::Monospace))
-                                                        .color(TEXT_SECONDARY),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&status_txt);
-                                        },
-                                    );
-
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !upd.checking,
-                                                egui::Button::new(
-                                                    RichText::new(lang.pick(
-                                                        "Проверить",
-                                                        "Check now",
-                                                    ))
-                                                    .font(FontId::new(
-                                                        11.5,
-                                                        FontFamily::Proportional,
-                                                    ))
-                                                    .color(if upd.checking {
-                                                        TEXT_MUTED
-                                                    } else {
-                                                        TEXT_PRIMARY
-                                                    }),
-                                                )
-                                                .fill(BG_CARD)
-                                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                .rounding(Rounding::same(6.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.updater.check_now();
-                                        }
-
-                                        if let Some(ref info) = upd.info {
-                                            if info.is_newer {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new(lang.pick(
-                                                                "Обновить",
-                                                                "Update",
-                                                            ))
-                                                            .font(FontId::new(
-                                                                11.5,
-                                                                FontFamily::Proportional,
-                                                            ))
-                                                            .color(BG_CANVAS)
-                                                            .strong(),
-                                                        )
-                                                        .fill(TEXT_PRIMARY)
-                                                        .stroke(Stroke::new(1.0_f32, TEXT_PRIMARY))
-                                                        .rounding(Rounding::same(6.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.updater.open_modal();
-                                                }
-                                                let skipped = info.latest_tag
-                                                    == settings_in.skipped_update_tag;
-                                                if !skipped
-                                                    && ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new(
-                                                                    lang.pick("Скрыть", "Skip"),
-                                                                )
-                                                                .font(FontId::new(
-                                                                    11.5,
-                                                                    FontFamily::Proportional,
-                                                                ))
-                                                                .color(TEXT_SECONDARY),
-                                                            )
-                                                            .fill(BG_CARD)
-                                                            .stroke(Stroke::new(
-                                                                1.0_f32,
-                                                                BORDER_SUBTLE,
-                                                            ))
-                                                            .rounding(Rounding::same(6.0)),
-                                                        )
-                                                        .clicked()
-                                                {
-                                                    if let Ok(mut s) = self.shared.settings.lock() {
-                                                        s.skipped_update_tag =
-                                                            info.latest_tag.clone();
-                                                        self.shared.mark_dirty();
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    });
-                                });
-                            });
+                        mono_core::widgets::update_settings_row(ui, &self.updater, lang == Lang::Ru);
 
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
@@ -2053,17 +1933,17 @@ impl MonomixApp {
                                 .add(
                                     egui::Button::new(
                                         RichText::new(lang.pick("Тест OSD", "Test OSD"))
-                                            .color(TEXT_PRIMARY),
+                                            .color(t.text),
                                     )
-                                    .fill(BG_SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .rounding(Rounding::same(6.0)),
+                                    .fill(t.elevated)
+                                    .stroke(Stroke::new(1.0_f32, t.border))
+                                    .rounding(Rounding::same(t.radius_control)),
                                 )
                                 .clicked()
                             {
                                 self.osd.show(OsdPayload::Volume {
                                     title: lang
-                                        .pick("monomix · Проверка OSD", "monomix · OSD Test")
+                                        .pick("mono.mix · Проверка OSD", "mono.mix · OSD Test")
                                         .to_string(),
                                     percent: 65,
                                     muted: false,
@@ -2077,11 +1957,11 @@ impl MonomixApp {
                                             "Папка настроек",
                                             "Settings folder",
                                         ))
-                                        .color(TEXT_PRIMARY),
+                                        .color(t.text),
                                     )
-                                    .fill(BG_SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                    .rounding(Rounding::same(6.0)),
+                                    .fill(t.elevated)
+                                    .stroke(Stroke::new(1.0_f32, t.border))
+                                    .rounding(Rounding::same(t.radius_control)),
                                 )
                                 .clicked()
                             {
@@ -2099,11 +1979,11 @@ impl MonomixApp {
                                                 lang.pick("Сбросить LOCK", "Reset LOCK"),
                                                 settings_in.saved_volumes.len()
                                             ))
-                                            .color(TEXT_SECONDARY),
+                                            .color(t.text),
                                         )
-                                        .fill(BG_SURFACE)
-                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                        .rounding(Rounding::same(6.0)),
+                                        .fill(t.elevated)
+                                        .stroke(Stroke::new(1.0_f32, t.border))
+                                        .rounding(Rounding::same(t.radius_control)),
                                     )
                                     .clicked()
                                 {
@@ -2163,12 +2043,13 @@ fn hotkey_row(
     reload_hk: &mut bool,
     lang: Lang,
 ) {
+    let t = mono_core::theme::active_tokens(ui.ctx());
     ui.horizontal_wrapped(|ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(190.0, 24.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.label(RichText::new(label).color(TEXT_SECONDARY));
+                ui.label(RichText::new(label).color(t.text));
             },
         );
         for &opt in options {
@@ -2178,11 +2059,11 @@ fn hotkey_row(
                     egui::Button::new(
                         RichText::new(opt.label_lang(lang))
                             .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(if active { BG_CANVAS } else { TEXT_PRIMARY }),
+                            .color(if active { t.accent_fg } else { t.text }),
                     )
-                    .fill(if active { TEXT_PRIMARY } else { BG_SURFACE })
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(6.0)),
+                    .fill(if active { t.accent } else { t.elevated })
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .rounding(Rounding::same(t.radius_control)),
                 )
                 .clicked()
             {
@@ -2194,17 +2075,18 @@ fn hotkey_row(
     });
 }
 
-fn mini_tag(ui: &mut egui::Ui, text: &str) {
+fn mini_tag(ui: &mut egui::Ui, text: &str) {
+    let t = mono_core::theme::active_tokens(ui.ctx());
     Frame::none()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+        .fill(t.surface)
+        .stroke(Stroke::new(1.0_f32, t.border_strong))
         .rounding(Rounding::same(4.0))
         .inner_margin(Margin::symmetric(5.0, 1.0))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(text)
                     .font(FontId::new(9.5, FontFamily::Monospace))
-                    .color(TEXT_SECONDARY),
+                    .color(t.text),
             );
         });
 }
@@ -2217,6 +2099,7 @@ fn monochrome_slider(
     muted: bool,
     width: f32,
 ) -> bool {
+    let t = mono_core::theme::active_tokens(ui.ctx());
     let height = 22.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(60.0), height), Sense::click_and_drag());
 
@@ -2240,7 +2123,7 @@ fn monochrome_slider(
         egui::pos2(rect.right() - pad, rect.center().y + track_h * 0.5),
     );
     ui.painter()
-        .rect_filled(track_rect, Rounding::same(3.0), BAR_EMPTY);
+        .rect_filled(track_rect, Rounding::same(3.0), t.elevated);
 
     // Live audio peak bar (subtle brighter zinc inside track)
     let peak_frac = peak.clamp(0.0, 1.0);
@@ -2252,16 +2135,16 @@ fn monochrome_slider(
         ui.painter().rect_filled(
             peak_rect,
             Rounding::same(3.0),
-            Color32::from_rgb(76, 76, 88),
+            t.border_strong,
         );
     }
 
     // Current volume level line & thumb
     let vol_frac = value.clamp(0.0, 1.0);
     let fill_col = if muted {
-        TEXT_MUTED
+        t.muted
     } else {
-        Color32::from_rgb(225, 225, 232)
+        t.accent
     };
     let vol_rect = Rect::from_min_size(
         egui::pos2(track_rect.left(), track_rect.center().y - 1.5),
@@ -2279,7 +2162,7 @@ fn monochrome_slider(
     ui.painter().circle_filled(
         egui::pos2(thumb_x, track_rect.center().y),
         thumb_r,
-        if muted { TEXT_SECONDARY } else { TEXT_PRIMARY },
+        if muted { t.muted } else { t.accent },
     );
 
     changed
@@ -2287,11 +2170,16 @@ fn monochrome_slider(
 
 impl eframe::App for MonomixApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        clear_color()
+        self.theme.tokens.clear_color()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_events_and_tray(ctx);
+        if self.shutdown_requested.swap(false, Ordering::SeqCst) {
+            self.tray = None;
+            self.quit_app(ctx);
+            return;
+        }
         if self.force_quit {
             return;
         }
@@ -2304,9 +2192,6 @@ impl eframe::App for MonomixApp {
         let mut is_vis = self.shared.visible.load(Ordering::Relaxed);
         let is_pinned = self.shared.pinned.load(Ordering::Relaxed);
 
-        // Detect visibility transition triggered from tray/hotkey/single-instance thread:
-        // render 1 fresh UI frame while still hidden, then reveal on the very next frame so
-        // DWM never flashes a stale/black OpenGL back-buffer.
         if self.startup_stage >= 2 {
             if is_vis && !self.was_visible {
                 self.was_visible = true;
@@ -2320,17 +2205,15 @@ impl eframe::App for MonomixApp {
                 hide_hwnd(self.hwnd);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
+                self.theme.sync_now(ctx, self.hwnd);
                 show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
-                apply_dwm_style(self.hwnd);
+                self.apply_dwm();
                 self.shown_at = Instant::now();
                 self.dwm_applied = true;
                 self.repaint_burst = 3;
             }
         }
 
-        // eframe 0.29 always calls window.set_visible(true) right after Frame 0.
-        // Always paint full UI on Frame 0 (even when --minimized, parked offscreen) so
-        // the GL swapchain is immediately valid and never solid black.
         let mut force_render_frame = false;
         if self.startup_stage == 0 {
             force_render_frame = true;
@@ -2347,8 +2230,9 @@ impl eframe::App for MonomixApp {
             }
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
+            self.theme.sync_now(ctx, self.hwnd);
             show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
-            apply_dwm_style(self.hwnd);
+            self.apply_dwm();
             self.shown_at = Instant::now();
             self.dwm_applied = true;
             self.was_visible = true;
@@ -2356,18 +2240,24 @@ impl eframe::App for MonomixApp {
         }
 
         if is_vis && !self.pending_reveal && !self.dwm_applied {
-            apply_dwm_style(self.hwnd);
+            self.apply_dwm();
             self.dwm_applied = true;
         }
 
         if is_vis && !self.pending_reveal {
+            self.theme.poll(ctx, self.hwnd);
+            let modal_open = self.updater.snapshot().modal_open;
             let auto_hide = self
                 .shared
                 .settings
                 .lock()
                 .map(|s| s.auto_hide_on_blur)
                 .unwrap_or(false);
-            if auto_hide && !is_pinned && self.shown_at.elapsed() > Duration::from_millis(380) {
+            if auto_hide
+                && !is_pinned
+                && !modal_open
+                && self.shown_at.elapsed() > Duration::from_millis(380)
+            {
                 let fg = get_foreground_hwnd();
                 if fg != 0 && fg != self.hwnd {
                     self.set_visible(ctx, false);
@@ -2378,7 +2268,9 @@ impl eframe::App for MonomixApp {
 
         if is_vis && !self.pending_reveal {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                if !ctx.wants_keyboard_input() {
+                if self.updater.snapshot().modal_open {
+                    self.updater.close_modal();
+                } else if !ctx.wants_keyboard_input() {
                     self.set_visible(ctx, false);
                     is_vis = false;
                 }
@@ -2404,8 +2296,8 @@ impl eframe::App for MonomixApp {
             return;
         }
 
-        if let Some((_, t)) = &self.status_toast {
-            if t.elapsed() > Duration::from_secs(3) {
+        if let Some((_, ts)) = &self.status_toast {
+            if ts.elapsed() > Duration::from_secs(3) {
                 self.status_toast = None;
             }
         }
@@ -2423,49 +2315,31 @@ impl eframe::App for MonomixApp {
             .map(|s| s.clone())
             .unwrap_or_default();
 
+        let t = self.theme.tokens;
         self.render_top_bar(ctx, &snap, &settings);
 
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
-                    .fill(BG_CANVAS)
+                    .fill(t.bg)
                     .inner_margin(Margin::symmetric(16.0, 12.0)),
             )
-            .show(ctx, |ui| {
-                match self.tab {
-                    Tab::Mixer => self.render_mixer_tab(ui, &snap, &settings),
-                    Tab::Devices => self.render_devices_tab(ui, &snap, &settings),
-                    Tab::Ducking => self.render_ducking_tab(ui, &snap, &settings),
-                    Tab::Settings => self.render_settings_tab(ui, &settings),
-                }
-
-                if let Some((ref msg, _)) = self.status_toast {
-                    egui::Area::new(Id::new("monomix_toast"))
-                        .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -14.0))
-                        .show(ctx, |ui| {
-                            Frame::none()
-                                .fill(TEXT_PRIMARY)
-                                .rounding(Rounding::same(7.0))
-                                .inner_margin(Margin::symmetric(12.0, 6.0))
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(msg)
-                                                .font(FontId::new(11.5, FontFamily::Proportional))
-                                                .color(BG_CANVAS),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                    );
-                                });
-                        });
-                }
+            .show(ctx, |ui| match self.tab {
+                Tab::Mixer => self.render_mixer_tab(ui, &snap, &settings),
+                Tab::Devices => self.render_devices_tab(ui, &snap, &settings),
+                Tab::Ducking => self.render_ducking_tab(ui, &snap, &settings),
+                Tab::Settings => self.render_settings_tab(ui, &settings),
             });
+
+        if let Some((ref msg, _)) = self.status_toast {
+            mono_core::widgets::toast_overlay(ctx, "monomix_toast", msg);
+        }
 
         let mut restart_for_update = false;
         mono_core::widgets::update_modal_overlay(
             ctx,
             &self.updater,
-            "monomix",
+            "mono.mix",
             settings.lang == Lang::Ru,
             || {
                 restart_for_update = true;
@@ -2476,7 +2350,7 @@ impl eframe::App for MonomixApp {
             return;
         }
 
-        // Request next frame cleanly without repainting while hidden
+        // Request next frame cleanly: 45ms only on live-meter tabs, low cadence elsewhere, 0% hidden
         if self.pending_reveal {
             ctx.request_repaint();
             wake_hidden_hwnd(self.hwnd);
@@ -2486,19 +2360,15 @@ impl eframe::App for MonomixApp {
             self.repaint_burst -= 1;
             ctx.request_repaint();
         } else if is_vis && self.shared.visible.load(Ordering::Relaxed) {
-            ctx.request_repaint_after(Duration::from_millis(45));
+            let needs_meters = matches!(self.tab, Tab::Mixer | Tab::Ducking);
+            let delay = if needs_meters {
+                Duration::from_millis(45)
+            } else if self.status_toast.is_some() {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(2)
+            };
+            ctx.request_repaint_after(delay);
         }
     }
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (idx, ch) in s.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
 }
