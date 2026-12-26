@@ -5,21 +5,21 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    GetMonitorInfoW, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA,
-    AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
-    DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, UpdateLayeredWindow, HWND_TOPMOST, MSG, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, HWND_TOPMOST, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_MOUSEACTIVATE, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::win_api::to_wide;
+use crate::win_api::{active_monitor_for_hotkey, is_monitor_in_fullscreen, to_wide};
 
 const OSD_W: i32 = 328;
 const OSD_H: i32 = 64;
@@ -61,8 +61,8 @@ struct OsdInner {
 struct OsdThreadState {
     inner: Arc<OsdInner>,
     shown_at: Option<Instant>,
-    last_payload: Option<OsdPayload>,
     timer_running: bool,
+    fading: bool,
 }
 
 static OSD_STATE: OnceLock<Mutex<OsdThreadState>> = OnceLock::new();
@@ -80,8 +80,8 @@ impl OsdHandle {
         let _ = OSD_STATE.set(Mutex::new(OsdThreadState {
             inner: inner.clone(),
             shown_at: None,
-            last_payload: None,
             timer_running: false,
+            fading: false,
         }));
 
         let inner_thread = inner.clone();
@@ -234,6 +234,7 @@ unsafe extern "system" fn osd_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as isize,
         WM_APP_SHOW_OSD => {
             if let Some(lock) = OSD_STATE.get() {
                 if let Ok(mut st) = lock.lock() {
@@ -244,15 +245,15 @@ unsafe extern "system" fn osd_wnd_proc(
                         .ok()
                         .and_then(|mut p| p.take());
                     if let Some(pl) = payload {
-                        st.last_payload = Some(pl.clone());
                         st.shown_at = Some(Instant::now());
-                        position_osd_on_cursor_monitor(hwnd);
+                        st.fading = false;
                         render_and_update_osd(hwnd, &pl, 255);
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        if !st.timer_running {
-                            SetTimer(hwnd, TIMER_FADE_ID, 20, None);
-                            st.timer_running = true;
-                        }
+                        // Raise HWND_TOPMOST AFTER ShowWindow so OSD always appears above Borderless/F11 fullscreen.
+                        position_and_raise_osd(hwnd);
+                        // Single one-shot timer for static hold phase (0 wakes during 1350ms hold).
+                        SetTimer(hwnd, TIMER_FADE_ID, 1350, None);
+                        st.timer_running = true;
                     }
                 }
             }
@@ -266,16 +267,21 @@ unsafe extern "system" fn osd_wnd_proc(
                         let hold = Duration::from_millis(1350);
                         let fade = Duration::from_millis(280);
                         if elapsed < hold {
-                            // Keep full alpha
+                            let rem = (hold - elapsed).as_millis().max(16) as u32;
+                            SetTimer(hwnd, TIMER_FADE_ID, rem, None);
                         } else if elapsed < hold + fade {
+                            if !st.fading {
+                                st.fading = true;
+                                SetTimer(hwnd, TIMER_FADE_ID, 16, None);
+                            }
                             let t = (elapsed - hold).as_secs_f32() / fade.as_secs_f32();
                             let alpha = ((1.0 - t).clamp(0.0, 1.0) * 255.0) as u8;
-                            if let Some(ref pl) = st.last_payload {
-                                render_and_update_osd(hwnd, pl, alpha);
-                            }
+                            // Update ONLY SourceConstantAlpha — zero disk I/O and zero GDI/DIB reallocation.
+                            update_layered_alpha_only(hwnd, alpha);
                         } else {
                             ShowWindow(hwnd, SW_HIDE);
                             st.shown_at = None;
+                            st.fading = false;
                             if st.timer_running {
                                 KillTimer(hwnd, TIMER_FADE_ID);
                                 st.timer_running = false;
@@ -293,9 +299,9 @@ unsafe extern "system" fn osd_wnd_proc(
                 .and_then(|st| st.inner.badge_visible.lock().ok().map(|b| *b))
                 .unwrap_or(wparam != 0);
             if show {
-                position_badge_top_right(hwnd);
                 render_mic_badge(hwnd);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                position_and_raise_badge(hwnd);
             } else {
                 ShowWindow(hwnd, SW_HIDE);
             }
@@ -310,20 +316,35 @@ unsafe extern "system" fn osd_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-unsafe fn position_osd_on_cursor_monitor(hwnd: HWND) {
-    let mut pt = POINT { x: 0, y: 0 };
-    let _ = GetCursorPos(&mut pt);
-    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        rcMonitor: std::mem::zeroed(),
-        rcWork: std::mem::zeroed(),
-        dwFlags: 0,
+unsafe fn update_layered_alpha_only(hwnd: HWND, alpha: u8) {
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: alpha,
+        AlphaFormat: AC_SRC_ALPHA as u8,
     };
-    if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
-        let w = mi.rcWork;
-        let x = w.left + ((w.right - w.left - OSD_W) / 2).max(0);
-        let y = w.top + 36;
+    let _ = UpdateLayeredWindow(
+        hwnd,
+        std::ptr::null_mut(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        std::ptr::null(),
+        0,
+        &blend,
+        ULW_ALPHA,
+    );
+}
+
+unsafe fn position_and_raise_osd(hwnd: HWND) {
+    if let Some(mon) = active_monitor_for_hotkey(0) {
+        let area = if is_monitor_in_fullscreen(mon.hmonitor, 0) {
+            mon.monitor
+        } else {
+            mon.work
+        };
+        let x = area.left + ((area.width() - OSD_W) / 2).max(0);
+        let y = area.top + (36.0 * mon.scale()).round() as i32;
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -331,24 +352,20 @@ unsafe fn position_osd_on_cursor_monitor(hwnd: HWND) {
             y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
 }
 
-unsafe fn position_badge_top_right(hwnd: HWND) {
-    let pt = POINT { x: 0, y: 0 };
-    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        rcMonitor: std::mem::zeroed(),
-        rcWork: std::mem::zeroed(),
-        dwFlags: 0,
-    };
-    if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
-        let w = mi.rcWork;
-        let x = (w.right - BADGE_W - 18).max(w.left);
-        let y = w.top + 16;
+unsafe fn position_and_raise_badge(hwnd: HWND) {
+    if let Some(mon) = active_monitor_for_hotkey(0) {
+        let area = if is_monitor_in_fullscreen(mon.hmonitor, 0) {
+            mon.monitor
+        } else {
+            mon.work
+        };
+        let x = (area.right - BADGE_W - (18.0 * mon.scale()).round() as i32).max(area.left);
+        let y = area.top + (16.0 * mon.scale()).round() as i32;
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -356,7 +373,7 @@ unsafe fn position_badge_top_right(hwnd: HWND) {
             y,
             0,
             0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
 }

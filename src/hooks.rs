@@ -5,21 +5,22 @@ use std::sync::{Arc, OnceLock};
 use eframe::egui;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_CONTROL, VK_MENU,
     VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    HHOOK, HWND_MESSAGE, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_APP, WM_HOTKEY, WM_MOUSEWHEEL,
-    WNDCLASSW,
+    PostQuitMessage, PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_APP, WM_HOTKEY,
+    WM_MOUSEWHEEL, WM_QUIT, WNDCLASSW,
 };
 
 use crate::audio::{AudioCmd, AudioShared, UiEvent};
 use crate::i18n::Lang;
 use crate::model::WheelModifier;
-use crate::win_api::{get_foreground_hwnd, hide_hwnd, is_window_visible, to_wide, wake_hidden_hwnd};
+use crate::win_api::{to_wide, wake_hidden_hwnd};
 
 const HK_MIXER: i32 = 1;
 const HK_SWITCH_OUTPUT: i32 = 2;
@@ -48,6 +49,7 @@ pub fn spawn_hooks(
         egui_ctx,
         mouse_hook: std::sync::atomic::AtomicIsize::new(0),
     });
+    let shared_for_mouse = shared.clone();
 
     std::thread::spawn(move || unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
@@ -88,11 +90,6 @@ pub fn spawn_hooks(
         shared.hook_hwnd.store(hwnd as isize, Ordering::Relaxed);
         register_hotkeys(hwnd, &shared);
 
-        let hhook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), hinst, 0);
-        if let Some(hctx) = HOOK_CTX.get() {
-            hctx.mouse_hook.store(hhook as isize, Ordering::Relaxed);
-        }
-
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -102,13 +99,35 @@ pub fn spawn_hooks(
             }
         }
 
-        if !hhook.is_null() {
-            let _ = UnhookWindowsHookEx(hhook);
-        }
         let _ = UnregisterHotKey(hwnd, HK_MIXER);
         let _ = UnregisterHotKey(hwnd, HK_SWITCH_OUTPUT);
         let _ = UnregisterHotKey(hwnd, HK_MIC_MUTE);
         shared.hook_hwnd.store(0, Ordering::Relaxed);
+    });
+
+    // Dedicated pure WH_MOUSE_LL thread: never performs cross-thread UI/ShowWindow calls,
+    // preventing LowLevelHooksTimeout stalls or silent unhooking during fullscreen switches.
+    let shared_mouse = shared_for_mouse;
+    std::thread::spawn(move || unsafe {
+        let tid = GetCurrentThreadId();
+        shared_mouse.mouse_hook_tid.store(tid, Ordering::SeqCst);
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let hhook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_proc), hinst, 0);
+        if let Some(hctx) = HOOK_CTX.get() {
+            hctx.mouse_hook.store(hhook as isize, Ordering::Relaxed);
+        }
+        if !hhook.is_null() {
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if shared_mouse.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            let _ = UnhookWindowsHookEx(hhook);
+        }
+        shared_mouse.mouse_hook_tid.store(0, Ordering::SeqCst);
     });
 }
 
@@ -126,6 +145,12 @@ pub fn shutdown_hooks(shared: &AudioShared) {
     if hwnd != 0 {
         unsafe {
             PostMessageW(hwnd as HWND, WM_APP_SHUTDOWN, 0, 0);
+        }
+    }
+    let mtid = shared.mouse_hook_tid.load(Ordering::SeqCst);
+    if mtid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(mtid, WM_QUIT, 0, 0);
         }
     }
 }
@@ -181,17 +206,10 @@ unsafe extern "system" fn hook_wnd_proc(
                 match wparam as i32 {
                     HK_MIXER => {
                         let main_hwnd = hctx.shared.main_hwnd.load(Ordering::Relaxed);
-                        let fg = get_foreground_hwnd();
-                        let open_and_focused = is_window_visible(main_hwnd) && fg == main_hwnd;
-                        if open_and_focused {
-                            hctx.shared.visible.store(false, Ordering::Relaxed);
-                            hide_hwnd(main_hwnd);
-                        } else {
-                            hctx.shared.push_event(UiEvent::ShowPopup);
-                            hctx.shared.visible.store(true, Ordering::Relaxed);
-                            wake_hidden_hwnd(main_hwnd);
-                            hctx.egui_ctx.request_repaint();
-                        }
+                        hctx.shared
+                            .push_event(UiEvent::TogglePopup { from_hotkey: true });
+                        wake_hidden_hwnd(main_hwnd);
+                        hctx.egui_ctx.request_repaint();
                     }
                     HK_SWITCH_OUTPUT => {
                         let _ = hctx

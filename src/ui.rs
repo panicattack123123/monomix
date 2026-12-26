@@ -17,10 +17,10 @@ use crate::model::{AudioSnapshot, HotkeyBinding, MixSettings, WheelModifier};
 use crate::osd::{OsdHandle, OsdPayload};
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style_for_theme, get_foreground_hwnd, hide_hwnd, is_autostart_enabled,
-    is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart,
-    set_hwnd_topmost, show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, stop_wav,
-    truncate_utf8, wake_hidden_hwnd, SingleInstanceGuard,
+    apply_dwm_style_for_theme, get_foreground_hwnd, hide_hwnd, hide_window_and_restore_focus,
+    is_autostart_enabled, is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor,
+    set_autostart, set_hwnd_topmost, show_window_fullscreen_aware, stop_wav, truncate_utf8,
+    wake_hidden_hwnd, MonitorTarget, RevealOptions, SingleInstanceGuard, WindowAnchor,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +48,11 @@ pub struct MonomixApp {
     was_visible: bool,
     pending_reveal: bool,
     repaint_burst: u8,
+    prev_fg_hwnd: isize,
+    temp_topmost: bool,
+    ever_had_focus: bool,
+    last_blur: Option<Instant>,
+    reveal_from_hotkey: bool,
 
     new_voice_app: String,
     autostart_cached: bool,
@@ -123,28 +128,17 @@ impl MonomixApp {
             let ctx = cc.egui_ctx.clone();
             let sh = shared.clone();
             std::thread::spawn(move || {
-                while !sh.stop.load(Ordering::Relaxed) {
-                    if g.wait_show_requested(200) {
-                        sh.push_event(UiEvent::ShowPopup);
-                        sh.visible.store(true, Ordering::Relaxed);
-                        wake_hidden_hwnd(hwnd);
-                        ctx.request_repaint();
+                while g.wait_show_until_stopped() {
+                    if sh.stop.load(Ordering::Relaxed) {
+                        break;
                     }
+                    sh.push_event(UiEvent::ShowPopup { from_hotkey: false });
+                    sh.visible.store(true, Ordering::Relaxed);
+                    wake_hidden_hwnd(hwnd);
+                    ctx.request_repaint();
                 }
             });
         }
-
-        spawn_hidden_poll_guard(
-            hwnd,
-            {
-                let sh = shared.clone();
-                move || sh.visible.load(Ordering::Relaxed)
-            },
-            {
-                let sh = shared.clone();
-                move || sh.stop.load(Ordering::Relaxed)
-            },
-        );
 
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let _shutdown_listener = mono_core::win::GracefulShutdownListener::spawn({
@@ -174,6 +168,11 @@ impl MonomixApp {
             was_visible: !start_minimized,
             pending_reveal: false,
             repaint_burst: 2,
+            prev_fg_hwnd: 0,
+            temp_topmost: false,
+            ever_had_focus: false,
+            last_blur: None,
+            reveal_from_hotkey: false,
             new_voice_app: String::new(),
             autostart_cached,
             status_toast: None,
@@ -193,7 +192,39 @@ impl MonomixApp {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
+    fn reveal_now(&mut self, ctx: &egui::Context) {
+        let pinned = self.shared.pinned.load(Ordering::Relaxed);
+        self.theme.sync_now(ctx, self.hwnd);
+        let out = show_window_fullscreen_aware(
+            self.hwnd,
+            RevealOptions {
+                width_logical: 780.0,
+                height_logical: 560.0,
+                anchor: WindowAnchor::Center,
+                monitor: if self.reveal_from_hotkey {
+                    MonitorTarget::ActiveOrCursor
+                } else {
+                    MonitorTarget::Cursor
+                },
+                always_topmost: pinned,
+                toolwindow: true,
+            },
+        );
+        if out.prev_fg_hwnd != 0 {
+            self.prev_fg_hwnd = out.prev_fg_hwnd;
+        }
+        self.temp_topmost = out.topmost_applied;
+        self.ever_had_focus = out.focused;
+        self.apply_dwm();
+        self.shown_at = Instant::now();
+        self.dwm_applied = true;
+    }
+
     fn set_visible(&mut self, ctx: &egui::Context, show: bool) {
+        self.set_visible_with_reason(ctx, show, false);
+    }
+
+    fn set_visible_with_reason(&mut self, ctx: &egui::Context, show: bool, from_blur: bool) {
         self.shared.visible.store(show, Ordering::Relaxed);
         if show {
             if !self.was_visible {
@@ -201,28 +232,37 @@ impl MonomixApp {
                 self.pending_reveal = true;
                 self.shown_at = Instant::now();
                 self.dwm_applied = false;
+                wake_hidden_hwnd(self.hwnd);
                 ctx.request_repaint();
             } else {
-                let pinned = self.shared.pinned.load(Ordering::Relaxed);
-                self.theme.sync_now(ctx, self.hwnd);
-                show_hwnd_on_cursor_monitor(self.hwnd, pinned);
-                self.apply_dwm();
-                self.shown_at = Instant::now();
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 2;
                 ctx.request_repaint();
             }
         } else {
+            if from_blur {
+                self.last_blur = Some(Instant::now());
+            }
             self.was_visible = false;
             self.pending_reveal = false;
+            self.ever_had_focus = false;
             self.repaint_burst = 0;
-            hide_hwnd(self.hwnd);
+            let prev = if from_blur {
+                self.prev_fg_hwnd = 0;
+                0
+            } else {
+                std::mem::take(&mut self.prev_fg_hwnd)
+            };
+            let drop_tm = std::mem::take(&mut self.temp_topmost)
+                || !self.shared.pinned.load(Ordering::Relaxed);
+            hide_window_and_restore_focus(self.hwnd, prev, drop_tm);
         }
     }
 
     fn quit_app(&mut self, ctx: &egui::Context) {
         self.force_quit = true;
         self.shared.stop.store(true, Ordering::Relaxed);
+        self._instance_guard.signal_waiter();
         let _ = self.cmd_tx.send(AudioCmd::Shutdown);
         shutdown_hooks(&self.shared);
         self.osd.shutdown();
@@ -242,18 +282,23 @@ impl MonomixApp {
     fn handle_events_and_tray(&mut self, ctx: &egui::Context) {
         for ev in self.shared.drain_events() {
             match ev {
-                UiEvent::ShowPopup => {
-                    if self.shared.visible.load(Ordering::Relaxed) {
-                        if !is_window_visible(self.hwnd) {
-                            self.was_visible = false;
-                        } else if self.startup_stage >= 2 {
-                            let pinned = self.shared.pinned.load(Ordering::Relaxed);
-                            self.theme.sync_now(ctx, self.hwnd);
-                            show_hwnd_on_cursor_monitor(self.hwnd, pinned);
-                            self.apply_dwm();
-                            self.shown_at = Instant::now();
-                            self.dwm_applied = true;
-                            self.repaint_burst = 2;
+                UiEvent::ShowPopup { from_hotkey } => {
+                    self.reveal_from_hotkey = from_hotkey;
+                    self.set_visible(ctx, true);
+                }
+                UiEvent::TogglePopup { from_hotkey } => {
+                    let currently_open = self.was_visible && is_window_visible(self.hwnd);
+                    if currently_open {
+                        self.set_visible(ctx, false);
+                    } else {
+                        let recently_blurred = !from_hotkey
+                            && self
+                                .last_blur
+                                .map(|t| t.elapsed() < Duration::from_millis(220))
+                                .unwrap_or(false);
+                        if !recently_blurred {
+                            self.reveal_from_hotkey = from_hotkey;
+                            self.set_visible(ctx, true);
                         }
                     }
                 }
@@ -2199,17 +2244,10 @@ impl eframe::App for MonomixApp {
                 self.shown_at = Instant::now();
                 self.dwm_applied = false;
             } else if !is_vis && self.was_visible {
-                self.was_visible = false;
-                self.pending_reveal = false;
-                self.repaint_burst = 0;
-                hide_hwnd(self.hwnd);
+                self.set_visible(ctx, false);
             } else if self.pending_reveal && is_vis {
                 self.pending_reveal = false;
-                self.theme.sync_now(ctx, self.hwnd);
-                show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
-                self.apply_dwm();
-                self.shown_at = Instant::now();
-                self.dwm_applied = true;
+                self.reveal_now(ctx);
                 self.repaint_burst = 3;
             }
         }
@@ -2217,24 +2255,23 @@ impl eframe::App for MonomixApp {
         let mut force_render_frame = false;
         if self.startup_stage == 0 {
             force_render_frame = true;
+            self.startup_stage = 1;
             if self.hide_after_first_frame {
-                self.startup_stage = 2;
-                self.hide_after_first_frame = false;
                 self.was_visible = false;
                 self.shared.visible.store(false, Ordering::Relaxed);
                 is_vis = false;
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            } else {
-                self.startup_stage = 1;
-                ctx.request_repaint();
             }
+            ctx.request_repaint();
         } else if self.startup_stage == 1 {
             self.startup_stage = 2;
-            self.theme.sync_now(ctx, self.hwnd);
-            show_hwnd_on_cursor_monitor(self.hwnd, is_pinned);
-            self.apply_dwm();
-            self.shown_at = Instant::now();
-            self.dwm_applied = true;
+            if self.hide_after_first_frame {
+                self.hide_after_first_frame = false;
+                self.was_visible = false;
+                self.shared.visible.store(false, Ordering::Relaxed);
+                hide_hwnd(self.hwnd);
+                return;
+            }
+            self.reveal_now(ctx);
             self.was_visible = true;
             self.repaint_burst = 2;
         }
@@ -2246,6 +2283,10 @@ impl eframe::App for MonomixApp {
 
         if is_vis && !self.pending_reveal {
             self.theme.poll(ctx, self.hwnd);
+            let fg = get_foreground_hwnd();
+            if fg == self.hwnd {
+                self.ever_had_focus = true;
+            }
             let modal_open = self.updater.snapshot().modal_open;
             let auto_hide = self
                 .shared
@@ -2256,13 +2297,13 @@ impl eframe::App for MonomixApp {
             if auto_hide
                 && !is_pinned
                 && !modal_open
+                && self.ever_had_focus
                 && self.shown_at.elapsed() > Duration::from_millis(380)
+                && fg != 0
+                && fg != self.hwnd
             {
-                let fg = get_foreground_hwnd();
-                if fg != 0 && fg != self.hwnd {
-                    self.set_visible(ctx, false);
-                    is_vis = false;
-                }
+                self.set_visible_with_reason(ctx, false, true);
+                is_vis = false;
             }
         }
 

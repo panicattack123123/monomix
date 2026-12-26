@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -31,9 +31,10 @@ static TONE_SWITCH: OnceLock<Vec<u8>> = OnceLock::new();
 static TONE_MUTE: OnceLock<Vec<u8>> = OnceLock::new();
 static TONE_UNMUTE: OnceLock<Vec<u8>> = OnceLock::new();
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub enum UiEvent {
-    ShowPopup,
+    ShowPopup { from_hotkey: bool },
+    TogglePopup { from_hotkey: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +62,7 @@ pub struct AudioShared {
     pub pinned: AtomicBool,
     pub main_hwnd: AtomicIsize,
     pub hook_hwnd: AtomicIsize,
+    pub mouse_hook_tid: AtomicU32,
     pub wheel_enabled_fast: AtomicBool,
     pub wheel_mod_fast: AtomicU8,
     pub wheel_step_fast: AtomicU8,
@@ -83,6 +85,7 @@ impl AudioShared {
             pinned: AtomicBool::new(false),
             main_hwnd: AtomicIsize::new(0),
             hook_hwnd: AtomicIsize::new(0),
+            mouse_hook_tid: AtomicU32::new(0),
             wheel_enabled_fast: AtomicBool::new(w_en),
             wheel_mod_fast: AtomicU8::new(w_mod),
             wheel_step_fast: AtomicU8::new(w_step),

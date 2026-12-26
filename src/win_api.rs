@@ -5,12 +5,14 @@ use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NO
 use windows_sys::Win32::System::Threading::{
     OpenMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 pub use mono_core::win::{
-    apply_dwm_style_for_theme, atomic_write, get_foreground_hwnd, get_system_dpi, hide_hwnd,
-    is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_hwnd_topmost,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, to_wide, truncate_utf8, wake_hidden_hwnd,
+    active_monitor_for_hotkey, apply_dwm_style_for_theme, atomic_write, get_foreground_hwnd,
+    get_system_dpi, hide_hwnd, hide_window_and_restore_focus, is_monitor_in_fullscreen,
+    is_window_visible, park_hwnd_offscreen, position_hwnd_on_cursor_monitor,
+    resolve_real_window_pid, set_hwnd_topmost, show_window_fullscreen_aware, to_wide,
+    truncate_utf8, wake_hidden_hwnd, MonitorTarget, RevealOptions, WindowAnchor,
 };
 
 const MUTEX_NAME: &str = "Local\\MonomixSingleInstanceMutex";
@@ -39,8 +41,12 @@ impl SingleInstanceGuard {
         mono_core::win::SingleInstanceGuard::acquire(MUTEX_NAME, SHOW_EVENT_NAME).map(Self)
     }
 
-    pub fn wait_show_requested(&self, timeout_ms: u32) -> bool {
-        self.0.wait_show_requested(timeout_ms)
+    pub fn wait_show_until_stopped(&self) -> bool {
+        self.0.wait_show_until_stopped()
+    }
+
+    pub fn signal_waiter(&self) {
+        self.0.signal_waiter();
     }
 }
 
@@ -75,11 +81,9 @@ pub fn get_foreground_pid_and_exe() -> Option<(u32, Option<String>)> {
         if hwnd.is_null() {
             return None;
         }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == 0 {
-            return None;
-        }
+        // Unwrap UWP ApplicationFrameWindow hosts to their real child CoreWindow PID
+        // so Alt+Wheel controls Xbox / Store / UWP fullscreen app volume directly.
+        let pid = resolve_real_window_pid(hwnd as isize)?;
         let exe = get_process_exe_name(pid);
         Some((pid, exe))
     }
