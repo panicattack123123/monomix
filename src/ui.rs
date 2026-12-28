@@ -59,6 +59,8 @@ pub struct MonomixApp {
     status_toast: Option<(String, Instant)>,
     last_tooltip_update: Option<Instant>,
     _shutdown_listener: Option<mono_core::win::GracefulShutdownListener>,
+    _tray_sync_watcher: Option<mono_core::win::ChildTraySyncWatcher>,
+    tray_sync_dirty: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
     force_quit: bool,
 }
@@ -98,11 +100,22 @@ impl MonomixApp {
             .lock()
             .map(|s| s.lang)
             .unwrap_or_default();
-        let tray = if crate::win_api::should_hide_tray() {
+        let initial_hide_tray = crate::win_api::should_hide_tray();
+        let tray = if initial_hide_tray {
             None
         } else {
             AppTray::new(cc.egui_ctx.clone(), shared.clone(), cmd_tx.clone(), hwnd, init_lang).ok()
         };
+        let tray_sync_dirty = Arc::new(AtomicBool::new(false));
+        let _tray_sync_watcher = mono_core::win::ChildTraySyncWatcher::spawn(initial_hide_tray, {
+            let dirty = tray_sync_dirty.clone();
+            let ctx_t = cc.egui_ctx.clone();
+            move |_hide| {
+                dirty.store(true, Ordering::SeqCst);
+                wake_hidden_hwnd(hwnd);
+                ctx_t.request_repaint();
+            }
+        });
         let updater = {
             let sh_en = shared.clone();
             let sh_stop = shared.clone();
@@ -178,6 +191,8 @@ impl MonomixApp {
             status_toast: None,
             last_tooltip_update: None,
             _shutdown_listener,
+            _tray_sync_watcher,
+            tray_sync_dirty,
             shutdown_requested,
             force_quit: false,
         }
@@ -324,10 +339,12 @@ impl MonomixApp {
             }
         }
 
-        if self
-            .last_tooltip_update
-            .map(|t| t.elapsed() >= Duration::from_secs(2))
-            .unwrap_or(true)
+        let tray_dirty = self.tray_sync_dirty.swap(false, Ordering::AcqRel);
+        if tray_dirty
+            || self
+                .last_tooltip_update
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true)
         {
             self.last_tooltip_update = Some(Instant::now());
             if crate::win_api::should_hide_tray() {
