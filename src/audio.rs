@@ -134,16 +134,41 @@ impl AudioShared {
 struct LiveSessionHandle {
     pid: u32,
     key: String,
+    instance_id: Option<String>,
     is_system: bool,
     vol: ISimpleAudioVolume,
     meter: Option<IAudioMeterInformation>,
+}
+
+// Grouping by executable is a UI convenience, not an audio-session identity.
+// Store both the original level and its exact WASAPI handle, including sessions
+// on a previous endpoint so switching output cannot strand them ducked.
+struct DuckVolumes<T> {
+    entries: HashMap<String, (f32, T)>,
+}
+impl<T> DuckVolumes<T> {
+    fn new() -> Self { Self { entries: HashMap::new() } }
+    fn original(&self, id: Option<&str>) -> Option<f32> {
+        self.entries.get(id?).map(|(volume, _)| *volume)
+    }
+    fn remember(&mut self, id: &str, volume: f32, handle: T) -> f32 {
+        self.entries.entry(id.to_owned()).or_insert((volume, handle)).0
+    }
+    fn set_volume(&mut self, id: Option<&str>, volume: f32, multiplier: f32) -> f32 {
+        if let Some(entry) = id.and_then(|id| self.entries.get_mut(id)) {
+            entry.0 = volume;
+            (volume * multiplier).clamp(0.0, 1.0)
+        } else {
+            volume
+        }
+    }
 }
 
 struct DuckState {
     last_voice_at: Option<Instant>,
     last_tick: Option<Instant>,
     mult: f32,
-    pre_duck_vols: HashMap<String, f32>,
+    pre_duck_vols: DuckVolumes<ISimpleAudioVolume>,
 }
 
 impl Default for DuckState {
@@ -152,7 +177,7 @@ impl Default for DuckState {
             last_voice_at: None,
             last_tick: None,
             mult: 1.0,
-            pre_duck_vols: HashMap::new(),
+            pre_duck_vols: DuckVolumes::new(),
         }
     }
 }
@@ -318,29 +343,13 @@ fn run_audio_loop(
 }
 
 fn restore_all_ducked(duck: &mut DuckState) {
-    if duck.pre_duck_vols.is_empty() {
-        duck.mult = 1.0;
-        return;
-    }
-    let restored_ok = unsafe {
-        if let Ok(sessions) = enumerate_render_sessions() {
-            for s in &sessions {
-                if let Some(&orig) = duck.pre_duck_vols.get(&s.key) {
-                    if orig.is_finite() {
-                        let _ = s.vol.SetMasterVolume(orig.clamp(0.0, 1.0), std::ptr::null());
-                    }
-                }
-            }
-            true
-        } else {
-            false
+    for (_, (orig, handle)) in duck.pre_duck_vols.entries.drain() {
+        if orig.is_finite() {
+            unsafe { let _ = handle.SetMasterVolume(orig.clamp(0.0, 1.0), std::ptr::null()); }
         }
-    };
-    if restored_ok {
-        duck.pre_duck_vols.clear();
-        duck.mult = 1.0;
-        duck.last_voice_at = None;
     }
+    duck.mult = 1.0;
+    duck.last_voice_at = None;
 }
 
 unsafe fn enumerate_devices(
@@ -424,9 +433,16 @@ unsafe fn enumerate_render_sessions() -> windows::core::Result<Vec<LiveSessionHa
             continue;
         }
 
+        let instance_id = ctrl2.GetSessionInstanceIdentifier().ok().and_then(|id| {
+            if id.is_null() { return None; }
+            let value = id.to_string().ok();
+            CoTaskMemFree(Some(id.as_ptr() as *const _));
+            value.filter(|v| !v.is_empty())
+        });
         out.push(LiveSessionHandle {
             pid,
             key,
+            instance_id,
             is_system,
             vol,
             meter,
@@ -504,6 +520,7 @@ unsafe fn poll_wasapi_and_tick(
         muted: bool,
         peak: f32,
         is_system: bool,
+        is_ducked: bool,
     }
     let mut grouped: BTreeMap<String, Agg> = BTreeMap::new();
     let mut voice_peak = 0.0_f32;
@@ -527,6 +544,7 @@ unsafe fn poll_wasapi_and_tick(
             muted: cur_mute,
             peak: 0.0,
             is_system: s.is_system,
+            is_ducked: false,
         });
         entry.peak = entry.peak.max(cur_peak);
         entry.vol = cur_vol;
@@ -560,7 +578,7 @@ unsafe fn poll_wasapi_and_tick(
         .unwrap_or(0.045);
     duck.last_tick = Some(now);
 
-    if !settings.ducking_enabled && !duck.pre_duck_vols.is_empty() {
+    if !settings.ducking_enabled && !duck.pre_duck_vols.entries.is_empty() {
         restore_all_ducked(duck);
     } else if settings.ducking_enabled {
         if target_mult < duck.mult {
@@ -574,23 +592,32 @@ unsafe fn poll_wasapi_and_tick(
         if duck.mult < 0.995 {
             snap.ducking_active = true;
             for s in &live {
+                let Some(id) = s.instance_id.as_deref() else { continue; };
                 if s.is_system
                     || settings.voice_apps.contains(&s.key)
                     || settings.duck_excluded_apps.contains(&s.key)
                 {
+                    if let Some((orig, handle)) = duck.pre_duck_vols.entries.remove(id) {
+                        let _ = handle.SetMasterVolume(orig, std::ptr::null());
+                    }
                     continue;
                 }
-                let orig = *duck
-                    .pre_duck_vols
-                    .entry(s.key.clone())
-                    .or_insert_with(|| s.vol.GetMasterVolume().unwrap_or(1.0));
+                let orig = match duck.pre_duck_vols.original(Some(id)) {
+                    Some(v) => v,
+                    None => {
+                        let Ok(v) = s.vol.GetMasterVolume() else { continue; };
+                        if !v.is_finite() { continue; }
+                        duck.pre_duck_vols.remember(id, v, s.vol.clone())
+                    }
+                };
                 let desired = (orig * duck.mult).clamp(0.0, 1.0);
                 let _ = s.vol.SetMasterVolume(desired, std::ptr::null());
                 if let Some(g) = grouped.get_mut(&s.key) {
                     g.vol = orig;
+                    g.is_ducked = true;
                 }
             }
-        } else if !duck.pre_duck_vols.is_empty() {
+        } else if !duck.pre_duck_vols.entries.is_empty() {
             restore_all_ducked(duck);
         }
     }
@@ -613,7 +640,7 @@ unsafe fn poll_wasapi_and_tick(
     let mut sessions_vec: Vec<AppSessionInfo> = grouped
         .into_iter()
         .map(|(key, a)| AppSessionInfo {
-            is_ducked: snap.ducking_active && duck.pre_duck_vols.contains_key(&key),
+            is_ducked: snap.ducking_active && a.is_ducked,
             key,
             display_name: a.display_name,
             volume: a.vol,
@@ -712,17 +739,10 @@ fn handle_cmd(
             }
             AudioCmd::SetAppVolume { key, volume } => {
                 let clamped = volume.clamp(0.0, 1.0);
-                if duck.pre_duck_vols.contains_key(&key) {
-                    duck.pre_duck_vols.insert(key.clone(), clamped);
-                }
                 if let Ok(sessions) = enumerate_render_sessions() {
-                    let apply_vol = if duck.mult < 0.995 && duck.pre_duck_vols.contains_key(&key) {
-                        (clamped * duck.mult).clamp(0.0, 1.0)
-                    } else {
-                        clamped
-                    };
                     for s in &sessions {
                         if s.key == key {
+                            let apply_vol = duck.pre_duck_vols.set_volume(s.instance_id.as_deref(), clamped, duck.mult);
                             let _ = s.vol.SetMasterVolume(apply_vol, std::ptr::null());
                             if clamped > 0.0 {
                                 let _ = s.vol.SetMute(false, std::ptr::null());
@@ -907,35 +927,16 @@ unsafe fn adjust_foreground_app(
                 .unwrap_or(&matched[0])
                 .key
                 .clone();
-            let base_vol = if let Some(&orig) = duck.pre_duck_vols.get(&key) {
-                orig
-            } else {
-                matched
-                    .iter()
-                    .find(|s| {
-                        s.meter
-                            .as_ref()
-                            .and_then(|m| m.GetPeakValue().ok())
-                            .unwrap_or(0.0)
-                            > 0.001
-                    })
-                    .unwrap_or(&matched[0])
-                    .vol
-                    .GetMasterVolume()
-                    .unwrap_or(1.0)
-            };
+            let selected = matched.iter().find(|s| {
+                s.meter.as_ref().and_then(|m| m.GetPeakValue().ok()).unwrap_or(0.0) > 0.001
+            }).unwrap_or(&matched[0]);
+            let base_vol = duck.pre_duck_vols.original(selected.instance_id.as_deref())
+                .unwrap_or_else(|| selected.vol.GetMasterVolume().unwrap_or(1.0));
             let new_vol = (base_vol + delta).clamp(0.0, 1.0);
-            if duck.pre_duck_vols.contains_key(&key) {
-                duck.pre_duck_vols.insert(key.clone(), new_vol);
-            }
-            let apply_vol = if duck.mult < 0.995 && duck.pre_duck_vols.contains_key(&key) {
-                (new_vol * duck.mult).clamp(0.0, 1.0)
-            } else {
-                new_vol
-            };
 
             let mut all_muted = delta <= 0.0;
             for s in &matched {
+                let apply_vol = duck.pre_duck_vols.set_volume(s.instance_id.as_deref(), new_vol, duck.mult);
                 let _ = s.vol.SetMasterVolume(apply_vol, std::ptr::null());
                 if delta > 0.0 {
                     let _ = s.vol.SetMute(false, std::ptr::null());
@@ -1053,4 +1054,34 @@ unsafe fn set_default_audio_endpoint(device_id: &str) -> windows::core::Result<(
         std::mem::transmute((*(*obj).vtbl).base[2]);
     release(raw_ptr);
     Ok(())
+}
+
+
+#[cfg(test)]
+mod duck_volume_tests {
+    use super::*;
+    #[test]
+    fn duck_levels_belong_to_individual_sessions() {
+        let mut levels = DuckVolumes::new();
+        // Two handles may share an executable but always have distinct IDs.
+        assert_eq!(levels.remember("same-exe/session-1", 0.2, 1u8), 0.2);
+        assert_eq!(levels.remember("same-exe/session-2", 0.8, 2u8), 0.8);
+        assert_eq!(levels.remember("same-exe/session-1", 0.01, 3u8), 0.2);
+        assert_eq!(levels.original(Some("same-exe/session-2")), Some(0.8));
+        assert_eq!(levels.original(None), None);
+        let mut restored: Vec<_> = levels.entries.drain().map(|(_, (level, handle))| (handle, level)).collect();
+        restored.sort_by_key(|(handle, _)| *handle);
+        assert_eq!(restored, vec![(1, 0.2), (2, 0.8)]);
+    }
+    #[test]
+    fn explicit_group_volume_change_updates_each_saved_session() {
+        let mut levels = DuckVolumes::new();
+        levels.remember("one", 0.2, ());
+        levels.remember("two", 0.8, ());
+        assert_eq!(levels.set_volume(Some("one"), 0.6, 0.5), 0.3);
+        assert_eq!(levels.original(Some("one")), Some(0.6));
+        assert_eq!(levels.original(Some("two")), Some(0.8));
+        assert_eq!(levels.set_volume(Some("two"), 0.6, 0.5), 0.3);
+        assert_eq!(levels.original(Some("two")), Some(0.6));
+    }
 }
